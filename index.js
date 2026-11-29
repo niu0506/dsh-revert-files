@@ -332,7 +332,8 @@ export function apply(ctx) {
    * @param {string} sessionId - 所属会话，用于沙箱策略。
    * @param {string[]} args - 共享前缀之后的参数。
    * @param {{cwd?: string, env?: Record<string, string|undefined>}} [options] - 工作目录与环境覆盖。
-   * @returns {Promise<{code: number|null, stdout: string, stderr: string}>} 退出情况与收集到的输出。
+   * @returns {Promise<{code: number|null, stdout: string, stderr: string, truncated: boolean}>} 退出情况与收集到的输出；
+   *   `truncated` 为 true 时 stdout/stderr 只是保留的尾部，不是完整输出。
    */
   const runGit = async (sessionId, args, options = {}) => {
     const subprocess = ctx.get('subprocess');
@@ -363,10 +364,19 @@ export function apply(ctx) {
       });
       try {
         const outcome = await child.done;
-        const stdout = child.collected?.stdout?.readFrom(0)?.text ?? '';
-        const stderr = child.collected?.stderr?.readFrom(0)?.text ?? '';
+        const out = child.collected?.stdout?.readFrom(0);
+        const err = child.collected?.stderr?.readFrom(0);
         const code = typeof outcome?.exitCode === 'number' ? outcome.exitCode : null;
-        return { code, stdout, stderr };
+        return {
+          code,
+          stdout: out?.text ?? '',
+          stderr: err?.text ?? '',
+          // 输出超过 `MAX_OUTPUT_BYTES` 时 `readFrom` 只交回**保留的尾部**：
+          // 头部已经滑出窗口，任何按行/NUL 解析这份文本的调用方都会从
+          // 一个片段开始读。把它标出来，让"必须完整"的调用方拒绝作答，
+          // 而不是把半份清单当成整份。
+          truncated: out?.lossy === true || err?.lossy === true,
+        };
       } finally {
         try {
           child.terminate();
@@ -432,7 +442,7 @@ export function apply(ctx) {
    * @param {string} sessionId - 所属会话。
    * @param {string[]} args - 共享前缀之后的参数。
    * @param {{cwd?: string, env?: Record<string, string|undefined>}} [options] - 工作目录与环境覆盖。
-   * @returns {Promise<{code: number|null, stdout: string, stderr: string}>} 成功的结果。
+   * @returns {Promise<{code: number|null, stdout: string, stderr: string, truncated: boolean}>} 成功的结果。
    */
   const gitOk = async (sessionId, args, options = {}) => {
     let result = await runGit(sessionId, args, options);
@@ -449,6 +459,10 @@ export function apply(ctx) {
       const code = /outside of your sparse-checkout definition/i.test(result.stderr) ? 'SPARSE_PATHSPEC_REFUSED: ' : '';
       throw new Error(`GIT_${args[0] ?? 'command'}_FAILED: ${code}${firstLine(result.stderr)}`);
     }
+    // 成功退出也可能被截断：`write-tree` 的 sha 或 `rev-parse` 的路径
+    // 只要缺一个字节，下游就会拿一个错的值继续跑。宁可失败，也不要
+    // 让一份不完整输出冒充完整输出。
+    if (result.truncated === true) throw new Error(`GIT_${args[0] ?? 'command'}_OUTPUT_TRUNCATED`);
     return result;
   };
 
@@ -609,21 +623,34 @@ export function apply(ctx) {
     return undefined;
   };
 
-  /** 该会话拥有固定快照的每一轮。 */
+  /**
+   * 该会话拥有固定快照的每一轮。
+   *
+   * 截断的输出在这里必须被当成失败而不是"就这些轮"：`--list` 会少列
+   * 快照、`resolveTurn` 的兜底会挑一个更早的轮，而 `lastHiddenTurn`
+   * 会把隐藏范围报小 —— 模型历史已经不含那几轮，聊天里却还显示着。
+   * @param {string} sessionId - 所属会话。
+   * @returns {Promise<number[]>} 升序的轮次。
+   */
   const snapshotTurns = async (sessionId) => {
     const repo = await repoFor(sessionId);
     // 单次有界查询：ref 从不被剪除，所以列出整个
     // `REF_ROOT` 会随着每个曾在此运行过的会话增长。
     const turns = new Set();
     const prefix = `${REF_ROOT}/${refPart(sessionId)}/`;
-    const result = await runGit(sessionId, ['for-each-ref', '--format=%(refname)', prefix], { cwd: repo.root });
-    if (result.code === 0) {
-      for (const line of result.stdout.split(/\r?\n/)) {
-        const name = line.trim();
-        if (!name.startsWith(prefix)) continue;
-        const turn = Number(name.slice(prefix.length).replace(/^turn-/, ''));
-        if (isPositiveTurn(turn)) turns.add(turn);
-      }
+    const result = await gitOk(sessionId, ['for-each-ref', '--format=%(refname)', prefix], { cwd: repo.root });
+    for (const line of result.stdout.split(/\r?\n/)) {
+      const name = line.trim();
+      if (!name.startsWith(prefix)) continue;
+      // 只有 `turn-<n>` 才是前像；`undo-<令牌>` 与本查询共用一个前缀，
+      // 但它属于反悔点，不是任何一轮的快照。按"去掉 turn- 再 Number"
+      // 解析会把 `undo-…` 读成 NaN 而漏掉正确形状之外的名字，所以这里
+      // 先把形状钉死。
+      const tail = name.slice(prefix.length);
+      const match = /^turn-([1-9][0-9]*)$/.exec(tail);
+      if (match === null) continue;
+      const turn = Number(match[1]);
+      if (isPositiveTurn(turn)) turns.add(turn);
     }
     return [...turns].sort((left, right) => left - right);
   };
@@ -753,6 +780,11 @@ export function apply(ctx) {
         { cwd: repo.root, env: { GIT_LITERAL_PATHSPECS: '1' } },
       );
       if (listed.code !== 0) continue;
+      // 被截断的输出只是保留的尾部：用它拼出来的清单会漏掉前面的文件，
+      // 而这份清单唯一的用途就是"点名会被永久删除的东西"。宁可抛给
+      // `casualtiesFor` 记一条警告，也不要把半份清单当成整份 ——
+      // 少列一个文件，用户就会在确认卡片上少看见一笔无法恢复的代价。
+      if (listed.truncated === true) throw new Error('GIT_ls-files_OUTPUT_TRUNCATED');
       for (const entry of listed.stdout.split('\u0000')) {
         if (entry !== '') casualties.push(entry);
       }
@@ -769,17 +801,21 @@ export function apply(ctx) {
    * 没有文件会被连带删除"完全一样。函数内部已经逐项容忍单条
    * `ls-files` 失败（`continue`），所以能走到这里的是一次真异常，
    * 不该被当成"没有"。
+   *
+   * 所以返回值分两栏：`paths` 是查到的文件，`complete` 说明这份清单
+   * 是否完整。查询失败或输出被截断时 `complete` 为 false —— 报告据此
+   * 说"没能查全"，而不是声称"没有"。
    * @param {string} sessionId - 所属会话。
    * @param {object} repo - 已解析的仓库。
    * @param {Array<{status: string, path: string}>} changed - 已算出的改动路径。
-   * @returns {Promise<string[]>} 连带删除清单；查询失败时为空。
+   * @returns {Promise<{paths: string[], complete: boolean}>} 连带删除清单与它是否完整。
    */
   const casualtiesFor = async (sessionId, repo, changed) => {
     try {
-      return await ignoredCasualtiesOf(sessionId, repo, changed);
+      return { paths: await ignoredCasualtiesOf(sessionId, repo, changed), complete: true };
     } catch (error) {
       ctx.logger?.warn?.(`revert-files: ignored-file casualties could not be listed: ${errorCode(error)}`);
-      return [];
+      return { paths: [], complete: false };
     }
   };
 
@@ -818,7 +854,7 @@ export function apply(ctx) {
    * "现在"固定成反悔点 —— 那才是这次回退真正覆盖掉的状态。
    * @param {string} sessionId - 所属会话。
    * @param {string} tree - 目标 tree。
-   * @returns {Promise<{changed: object[], repo: object, undo: number|undefined, casualties: string[]}>} 结果。
+   * @returns {Promise<{changed: object[], repo: object, undo: number|undefined, casualties: {paths: string[], complete: boolean}}>} 结果。
    */
   const restoreTree = async (sessionId, tree) => {
     const repo = await repoFor(sessionId);
@@ -1434,17 +1470,27 @@ export function apply(ctx) {
    * 这些文件挡在恢复目标的位置上（一个被跟踪文件要从目录变回文件），
    * 所以它们会被删掉，而且不在快照里 —— 删了就是没了。预览与执行
    * 说同一句话，用户才能在点确认之前看见代价。
-   * @param {string[]} casualties - `casualtiesFor` 的结果。
+   *
+   * 清单查不全时**必须说出来**：`complete: false` 的那一次不能渲染成
+   * 与"确实没有文件会被连带删除"一模一样的空报告。没查出名字，不等于
+   * 没有代价 —— 后者会被当成"可以放心确认"，而前者恰恰是需要有人去
+   * 手动核对的那一种。
+   * @param {{paths: string[], complete: boolean}} casualties - `casualtiesFor` 的结果。
    * @param {'plan'|'done'} mode - 尚未发生还是已经发生。
-   * @returns {string[]} 这些行；没有时为空。
+   * @returns {string[]} 这些行；既没有文件、清单又完整时为空。
    */
   const describeCasualties = (casualties, mode) => {
-    if (!Array.isArray(casualties) || casualties.length === 0) return [];
+    const paths = Array.isArray(casualties?.paths) ? casualties.paths : [];
+    const warning =
+      '⚠ 没能查全会被一并删除的 Git 忽略文件（本次输出被截断或查询失败）。' +
+      '那里可能还有无法恢复的字节，请先自行核对恢复目标位置上的目录，再确认这次回退。';
+    if (casualties?.complete !== true) return [warning];
+    if (paths.length === 0) return [];
     const verb = mode === 'plan' ? '会一并删除' : '已一并删除';
     const lines = [`⚠ 以下被 Git 忽略的文件${verb}（它们不在快照里，无法恢复）：`];
-    for (const item of casualties.slice(0, MAX_LISTED_FILES)) lines.push(`  ${item}`);
-    if (casualties.length > MAX_LISTED_FILES) {
-      lines.push(`  …另有 ${casualties.length - MAX_LISTED_FILES} 个未列出。`);
+    for (const item of paths.slice(0, MAX_LISTED_FILES)) lines.push(`  ${item}`);
+    if (paths.length > MAX_LISTED_FILES) {
+      lines.push(`  …另有 ${paths.length - MAX_LISTED_FILES} 个未列出。`);
     }
     return lines;
   };
@@ -2184,6 +2230,19 @@ export function apply(ctx) {
   };
 
   /**
+   * 把一行命令输入切成词元。
+   *
+   * 两个解析器（`/revert`、`/delete-session`）必须按同一种方式切分，
+   * 否则同一个输入会在一处被接受、在另一处被拒绝。
+   * @param {unknown} line - 原始命令输入。
+   * @returns {string[]} 非空词元。
+   */
+  const tokenize = (line) =>
+    String(line ?? '')
+      .split(/\s+/)
+      .filter((token) => token !== '');
+
+  /**
    * 解析一行 `/delete-session`：`--id <sessionId>` 以及可选的
    * `--plan`、`--force`。不可用的参数是错误，绝不静默回落 ——
    * 删除是永久的，所以没有值的 `--id` 绝不能挑一个会话。
@@ -2192,9 +2251,7 @@ export function apply(ctx) {
    */
   const parseDeleteLine = (line) => {
     const request = { sessionId: undefined, plan: false, force: false, error: undefined };
-    const tokens = String(line ?? '')
-      .split(/\s+/)
-      .filter((token) => token !== '');
+    const tokens = tokenize(line);
     for (let position = 0; position < tokens.length; position += 1) {
       const token = tokens[position];
       if (token === '--plan') {
@@ -2249,9 +2306,7 @@ export function apply(ctx) {
       undo: undefined,
       error: undefined,
     };
-    const tokens = String(line ?? '')
-      .split(/\s+/)
-      .filter((token) => token !== '');
+    const tokens = tokenize(line);
     for (let position = 0; position < tokens.length; position += 1) {
       const token = tokens[position];
       const value = tokens[position + 1];

@@ -16,6 +16,8 @@
  */
 import fs from 'node:fs';
 
+import { check, report } from './harness.mjs';
+
 // --- 最小 DOM -----------------------------------------------------------
 class El {
   constructor(tag) {
@@ -455,8 +457,6 @@ await new Promise((resolve) => setTimeout(resolve, 0));
 const row = container.children[0];
 const strip = row.children.find((child) => String(child.className).includes('_actions'));
 const seat = strip === undefined ? null : strip.querySelector('[data-revert-files-seat]');
-const results = [];
-const check = (label, ok, detail = '') => results.push(`${ok ? 'PASS' : 'FAIL'} ${label}${detail === '' ? '' : `: ${detail}`}`);
 
 check('the action strip is found from the seat', strip !== undefined);
 check('the seat lands in the action strip', seat !== null);
@@ -1180,7 +1180,52 @@ check(
   JSON.stringify({ missing: zhKeys.filter((key) => !enKeys.includes(key)) }),
 );
 
-for (const line of results) console.log(line);
-const passed = results.every((line) => line.startsWith('PASS'));
-console.log(passed ? 'ALL PASS' : 'FAILURES');
-if (!passed) process.exitCode = 1;
+// --- 两端共享的常量必须一致 -----------------------------------------
+// `MAX_HIDDEN_TURNS` 在宿主与浏览器两边各有一份。一旦只改一边，宿主会
+// 遮蔽更多轮次而浏览器只隐藏更少 —— 模型历史已经不含那几轮，聊天里却
+// 还显示着，而这种不一致没有任何运行时症状。契约只能有一份数值。
+/** 读出一个 `const NAME = <字面量>` 的值（数字或字符串）。 */
+const constantIn = (file, name) => {
+  const source = fs.readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+  const match = new RegExp(`(?:const|let)\\s+${name}\\s*=\\s*(?:'([^']*)'|"([^"]*)"|([0-9_]+))`).exec(source);
+  if (match === null) return undefined;
+  if (match[1] !== undefined) return match[1];
+  if (match[2] !== undefined) return match[2];
+  return Number(match[3].replace(/_/g, ''));
+};
+const hostLimit = constantIn('index.js', 'MAX_HIDDEN_TURNS');
+const clientLimit = constantIn('client.js', 'MAX_HIDDEN_TURNS');
+check(
+  'both halves share one hidden-turn limit',
+  hostLimit !== undefined && hostLimit === clientLimit,
+  `host=${hostLimit} client=${clientLimit}`,
+);
+
+// 检查点协议是第二份跨端契约：宿主写下空 `user/message` 并把 source
+// 标成 `revert-files`，浏览器按同一对值把它认回来。两边各写一遍，改了
+// 一边不会报错 —— 只是那条轮次不再隐藏。
+const hostKind = constantIn('index.js', 'CONVERSATION_SOURCE_KIND');
+const clientKind = constantIn('client.js', 'ROLLBACK_SOURCE_KIND');
+const hostEvent = constantIn('index.js', 'CONVERSATION_EVENT_TYPE');
+const clientEvent = constantIn('client.js', 'ROLLBACK_EVENT_TYPE');
+check(
+  'the two halves agree on the checkpoint protocol',
+  hostKind !== undefined && hostKind === clientKind && hostEvent !== undefined && hostEvent === clientEvent,
+  `kind host=${hostKind} client=${clientKind}; event host=${hostEvent} client=${clientEvent}`,
+);
+
+// 回退座位上的按钮没有 `dshrvact`（那套样式属于操作条内的紧凑外观），
+// 它靠 `.dshrvturn button` 拿到自己的尺寸与边框。改掉类名就会让没有
+// 操作条的行渲染成一个完全裸的按钮 —— 而这里断言的是那个容器里的
+// 按钮确实是本插件渲染的按钮，不是别的东西。
+check(
+  'the fallback seat holds the revert button',
+  plainRow.children.some(
+    (child) =>
+      child.className === 'dshrvturn' &&
+      (child.children ?? []).some((button) => button.__props?.title === 'action.title'),
+  ),
+  JSON.stringify(plainRow.children.map((child) => child.className)),
+);
+
+report();

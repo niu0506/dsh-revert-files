@@ -19,14 +19,12 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { apply } from '../index.js';
+import { check, report } from './harness.mjs';
 
 const COMMAND = 'revert';
 /** Host 用来标记一次对话回滚的消息来源种类。 */
 const SOURCE_KIND = 'revert-files';
 
-const results = [];
-const check = (label, ok, detail = '') =>
-  results.push(`${ok ? 'PASS' : 'FAIL'} ${label}${ok || detail === '' ? '' : `: ${detail}`}`);
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 
 const gitPath = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout?.trim() ?? '';
@@ -1249,7 +1247,7 @@ await harness('the stale turn/end harness', staleEndOnce, (stale) => {
     stale.appendedByRevert === 0,
     String(stale.appendedByRevert),
   );
-  check('the files are still restored', stale.restored === 'v0\n', JSON.stringify(stale.restored));
+  check('the stale-end harness still restores the files', stale.restored === 'v0\n', JSON.stringify(stale.restored));
   check('the stale-end harness logged no snapshot warning', stale.warnings.length === 0, JSON.stringify(stale.warnings));
 });
 
@@ -1971,7 +1969,7 @@ await harness('the mid-turn-load harness', midTurnLoadOnce, (mid) => {
     JSON.stringify(mid.outcome),
   );
   check('the conversation is left alone while it runs', mid.appendedByRevert === 0, String(mid.appendedByRevert));
-  check('the files are still restored', mid.restored === 'v0\n', JSON.stringify(mid.restored));
+  check('the mid-turn harness still restores the files', mid.restored === 'v0\n', JSON.stringify(mid.restored));
   check('the mid-turn harness logged no snapshot warning', mid.warnings.length === 0, JSON.stringify(mid.warnings));
 });
 
@@ -2037,8 +2035,180 @@ await harness('the hidden-range harness', hiddenRangeOnce, (range) => {
   );
 });
 
-for (const line of results) console.log(line);
+// --- 输出被截断时不得冒充完整清单 ----------------------------------
+// subprocess 的 stdout/stderr 收集器有上限（插件设的是 8 MiB）；一旦
+// 超限，`readFrom(0)` 返回的只是**保留的尾部**，并带 `lossy: true`。
+// 插件此前从不检查这个标志，于是：
+//   - 连带删除清单会从片段开始解析，预览与报告都会少列那些"删了就没了"
+//     的忽略文件 —— 而这正是 README 承诺"务必在确认前看一眼"的地方；
+//   - `for-each-ref` 被截断会让 `--list` 少列轮次。
+// 两处都必须变成"说不完整"，而不是安静地报出一份看起来完整的清单。
+/**
+ * 把真实 subprocess 接缝包一层，让指定命令的输出看起来被截断。
+ * @param {(argv: string[]) => boolean} matches - 哪些调用要伪装成截断。
+ * @returns {object} 该接缝。
+ */
+const truncatedSeam = (matches) => ({
+  resolveExecutable: (name, ...rest) => subprocess.resolveExecutable(name, ...rest),
+  spawn(spec) {
+    const handle = subprocess.spawn(spec);
+    const lossy = matches(spec.argv);
+    return {
+      ...handle,
+      collected: {
+        stdout: { readFrom: (from) => ({ ...handle.collected.stdout.readFrom(from), lossy }) },
+        stderr: { readFrom: (from) => ({ ...handle.collected.stderr.readFrom(from), lossy }) },
+      },
+    };
+  },
+});
 
-const failed = results.filter((line) => line.startsWith('FAIL'));
-console.log(failed.length === 0 ? 'ALL PASS' : 'FAILURES');
-if (failed.length > 0) process.exitCode = 1;
+/** 这些 argv 里的子命令是哪一个（跳过共享前缀）。 */
+const subcommandOf = (argv) => argv.slice(1).find((token) => /^[a-z][a-z-]*$/.test(token));
+
+const truncatedCasualtyOnce = async () => {
+  const sessionId = 'session-truncated-casualty';
+  const repo = seedRepo({ prefix: 'dsh-revert-trunc-', seed: { '.gitignore': 'dist/\n', dist: 'tracked-file\n' } });
+  git(['commit', '-qm', 'init'], repo);
+
+  const { session, log } = fakeSession({ sessionId, cwd: repo, mode: 'throw', message: 'no conversation here' });
+  const seam = truncatedSeam((argv) => subcommandOf(argv) === 'ls-files');
+  const { ctx, handlers, commands, warnings } = makeContext({ sessionId, session, seam });
+  apply(ctx);
+  let seq = 0;
+  const emit = (event) => {
+    log.push(event);
+    handlers.get('session/event')(session, event);
+  };
+  const revert = (rawInput) =>
+    commands.find((definition) => definition.name === COMMAND)?.handler({ agent: { id: sessionId }, rawInput });
+
+  emit({ type: 'turn/start', seq: (seq += 1), time: 0, data: { turn: 1 } });
+  await waitForTurnRef(repo, 1, warnings);
+  fs.rmSync(path.join(repo, 'dist'));
+  fs.mkdirSync(path.join(repo, 'dist'));
+  fs.writeFileSync(path.join(repo, 'dist', 'bundle.js'), 'PRECIOUS-BUILD\n');
+  emit({ type: 'turn/end', seq: (seq += 1), time: 0, data: { turn: 1, reason: { kind: 'completed' } } });
+
+  const plan = await revert('--turn 1 --plan');
+  const applied = await revert('--turn 1');
+
+  fs.rmSync(repo, { recursive: true, force: true });
+  return { plan, applied, warnings };
+};
+
+await harness('the truncated-casualty harness', truncatedCasualtyOnce, (value) => {
+  const planText = String(value.plan?.text ?? '');
+  // 查不全时绝不能说"没有文件会被删"：那是一句会让用户放心点确认的话。
+  check(
+    'a truncated casualty list is disclosed as incomplete',
+    planText.includes('没能查全'),
+    planText,
+  );
+  check(
+    'the incomplete plan does not claim nothing will be deleted',
+    !planText.includes('没有需要恢复的改动') || planText.includes('没能查全'),
+    planText,
+  );
+  check(
+    'a truncated listing is logged rather than swallowed',
+    value.warnings.some((line) => line.includes('TRUNCATED')),
+    JSON.stringify(value.warnings),
+  );
+  check(
+    'the applied report discloses the incomplete listing too',
+    String(value.applied?.text ?? '').includes('没能查全'),
+    String(value.applied?.text),
+  );
+});
+
+const truncatedTurnsOnce = async () => {
+  const sessionId = 'session-truncated-turns';
+  const repo = seedRepo({ prefix: 'dsh-revert-turns-', seed: { 'f.txt': 'v0\n' } });
+  git(['commit', '-qm', 'init'], repo);
+  git(['update-ref', `refs/dsh/revert-files/${refPart(sessionId)}/turn-1`, git(['write-tree'], repo).trim()], repo);
+
+  const { session } = fakeSession({ sessionId, cwd: repo, mode: 'throw', message: 'no conversation here' });
+  const seam = truncatedSeam((argv) => subcommandOf(argv) === 'for-each-ref');
+  const { ctx, commands } = makeContext({ sessionId, session, seam });
+  apply(ctx);
+  const list = await commands
+    .find((definition) => definition.name === COMMAND)
+    ?.handler({ agent: { id: sessionId }, rawInput: '--list' });
+
+  fs.rmSync(repo, { recursive: true, force: true });
+  return { list };
+};
+
+await harness('the truncated-turn-list harness', truncatedTurnsOnce, (value) => {
+  const text = String(value.list?.text ?? '');
+  // 截断的 ref 列表不能渲染成"就这些轮"：那会少列快照，并让
+  // `resolveTurn` 的兜底挑一个更早的轮。
+  check('a truncated turn listing is an error, not a short list', value.list?.kind === 'error', text);
+  check('the truncated turn listing says why', text.includes('TRUNCATED'), text);
+});
+
+// --- 反悔点 ref 不得混进轮次列表 ------------------------------------
+// `undo-<令牌>` 与 `turn-<n>` 共用一个 ref 前缀。解析若按"去掉 turn-
+// 再 Number"，`undo-1730…` 会得到 NaN 而恰好被漏掉 —— 但那是巧合，
+// 不是形状约束：任何看起来像数字的畸形名字都会被当成某一轮。这里既
+// 验证反悔点不出现，也验证畸形名字不出现。
+const undoRefExclusionOnce = async () => {
+  const sessionId = 'session-undo-ref';
+  const repo = seedRepo({ prefix: 'dsh-revert-undo-ref-', seed: { 'f.txt': 'v0\n' } });
+  git(['commit', '-qm', 'init'], repo);
+  const prefix = `refs/dsh/revert-files/${refPart(sessionId)}`;
+  const tree = git(['write-tree'], repo).trim();
+  git(['update-ref', `${prefix}/turn-2`, tree], repo);
+  git(['update-ref', `${prefix}/undo-1730000000000`, tree], repo);
+
+  const { session } = fakeSession({ sessionId, cwd: repo, mode: 'throw', message: 'no conversation here' });
+  const { ctx, commands } = makeContext({ sessionId, session });
+  apply(ctx);
+  const revert = (rawInput) =>
+    commands.find((definition) => definition.name === COMMAND)?.handler({ agent: { id: sessionId }, rawInput });
+  const list = await revert('--list');
+
+  fs.rmSync(repo, { recursive: true, force: true });
+  return { list };
+};
+
+await harness('the undo-ref exclusion harness', undoRefExclusionOnce, (value) => {
+  const text = String(value.list?.text ?? '');
+  check('the real snapshot turn is listed', text.includes('第 2 轮'), text);
+  check('an undo ref is not listed as a turn', !text.includes('第 1730'), text);
+});
+
+// `turn-01` 是唯一能区分新旧解析的 ref 形状：旧实现 `Number('01')` 得到 1，
+// 于是"第 1 轮"凭空存在 —— 隐式轮次会回落到它，并声称"第 1 轮没有可用的
+// 快照"（真话是"没有任何快照"）。仅当它是**唯一** ref 时才观察得到，
+// 否则真实轮次总会盖住这个影响。
+const paddedTurnRefOnce = async () => {
+  const sessionId = 'session-padded-ref';
+  const repo = seedRepo({ prefix: 'dsh-revert-padded-', seed: { 'f.txt': 'v0\n' } });
+  git(['commit', '-qm', 'init'], repo);
+  const prefix = `refs/dsh/revert-files/${refPart(sessionId)}`;
+  git(['update-ref', `${prefix}/turn-01`, git(['write-tree'], repo).trim()], repo);
+
+  const { session } = fakeSession({ sessionId, cwd: repo, mode: 'throw', message: 'no conversation here' });
+  const { ctx, commands } = makeContext({ sessionId, session });
+  apply(ctx);
+  const implicit = await commands
+    .find((definition) => definition.name === COMMAND)
+    ?.handler({ agent: { id: sessionId }, rawInput: '' });
+
+  fs.rmSync(repo, { recursive: true, force: true });
+  return { implicit };
+};
+
+await harness('the zero-padded ref harness', paddedTurnRefOnce, (value) => {
+  const text = String(value.implicit?.text ?? '');
+  check('a zero-padded turn ref is not a turn', !text.includes('第 1 轮'), text);
+  check(
+    'with no real snapshot the report says so',
+    text.includes('没有可用的快照'),
+    text,
+  );
+});
+
+report();

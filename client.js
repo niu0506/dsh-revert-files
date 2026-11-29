@@ -38,8 +38,17 @@ window.__ModuleLoader__.load({
     const h = React.createElement;
 
     const NS = '@local/revert-files';
-    /** 宿主用来标记一次对话回滚的消息 source 类型。 */
+    /**
+     * 宿主用来标记一次对话回滚的消息 source 类型。
+     *
+     * 这两个值与宿主侧的 `CONVERSATION_SOURCE_KIND` / `CONVERSATION_EVENT_TYPE`
+     * 必须逐字相同：宿主写检查点、浏览器读检查点，任一侧改动而另一侧没跟上，
+     * 「已撤回的轮次继续隐藏」就会静默失效（没有报错，只是不再隐藏）。
+     * 测试 `the two halves agree on the checkpoint protocol` 钉住这份契约。
+     */
     const ROLLBACK_SOURCE_KIND = 'revert-files';
+    /** 承载检查点 source 的事件类型（空 `user/message`）。 */
+    const ROLLBACK_EVENT_TYPE = 'user/message';
 
     /** 中文字典。 */
     const zh = {
@@ -234,7 +243,7 @@ window.__ModuleLoader__.load({
       const data = isRecord(event.data) ? event.data : undefined;
       if (data === undefined) return undefined;
       const source =
-        event.type === 'user/message' ? data.source : isRecord(data.message) ? data.message.source : undefined;
+        event.type === ROLLBACK_EVENT_TYPE ? data.source : isRecord(data.message) ? data.message.source : undefined;
       if (!isRecord(source) || source.kind !== ROLLBACK_SOURCE_KIND) return undefined;
       return source;
     }
