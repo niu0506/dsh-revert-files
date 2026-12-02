@@ -56,15 +56,19 @@ const subprocess = {
     if (name !== 'git') throw new Error(`unexpected executable ${name}`);
     return gitPath;
   },
-  spawn({ argv, cwd, env, signal }) {
+  spawn({ argv, cwd, env, signal, stdio }) {
+    const stdin = stdio?.stdin;
     const child = spawn(argv[0], argv.slice(1), {
       cwd,
       // 插件会清空 Git 选择器，但不继承其他任何东西；真正的缝隙保留
       // 环境中的环境变量，因此 PATH 对 Git 的辅助程序依然可用。
       env: { ...process.env, ...env },
       signal,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      // `{ data }` 是这个缝隙的批量 stdin 形状：写完就关。回收用
+      // `update-ref --stdin`，没有这一条它读到的永远是空输入。
+      stdio: [typeof stdin === 'object' && stdin !== null ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
+    if (typeof stdin === 'object' && stdin !== null) child.stdin.end(stdin.data);
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (chunk) => {
@@ -2209,6 +2213,329 @@ await harness('the zero-padded ref harness', paddedTurnRefOnce, (value) => {
     text.includes('没有可用的快照'),
     text,
   );
+});
+
+// --- 快照 ref 是有限窗口 -------------------------------------------------
+// 每条快照 ref 都把一棵 tree 钉在对象库里，`git gc` 剪不到它；只增不删
+// 的话，一个长期使用的会话会让对象库随轮次线性增长。所以回收是插件的
+// 一部分：滑动窗口在每轮落盘后丢掉窗口外最老的一条，`/revert --gc` 则
+// 扫全场（含孤儿私有索引），`--prune` 再让 Git 真正释放字节。
+
+/** 该仓库里所有插件 ref 的名字，升序。 */
+const pluginRefs = (repo) =>
+  git(['for-each-ref', '--format=%(refname)', 'refs/dsh/revert-files'], repo)
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+
+/**
+ * 连跑四轮快照，然后让 `--gc --keep 2` 把最老的两轮收掉。
+ *
+ * 断言的是"预览不动、执行才动"以及"窗口外被删、窗口内留下"：回收删的是
+ * 别人可能还要用的历史，先预览后执行不是礼貌，是唯一安全的顺序。
+ */
+const collectionOnce = async () => {
+  const sessionId = 'session-gc';
+  const repo = seedRepo({ prefix: 'dsh-revert-gc-', seed: { 'f.txt': 'v0\n' } });
+  const { session } = fakeSession({ sessionId, cwd: repo, mode: 'plain' });
+  const { ctx, handlers, commands, warnings } = makeContext({ sessionId, session });
+  apply(ctx);
+  for (let turn = 1; turn <= 4; turn += 1) {
+    fs.writeFileSync(path.join(repo, 'f.txt'), `v${turn}\n`);
+    handlers.get('session/event')(session, { type: 'turn/start', seq: turn * 2, time: 0, data: { turn } });
+    handlers.get('session/event')(session, {
+      type: 'turn/end',
+      seq: turn * 2 + 1,
+      time: 0,
+      data: { turn, reason: { kind: 'completed' } },
+    });
+    await waitForTurnRef(repo, turn, warnings);
+  }
+  const handler = commands.find((definition) => definition.name === COMMAND)?.handler;
+  const before = pluginRefs(repo);
+  const preview = await handler({ agent: { id: sessionId }, rawInput: '--gc --keep 2 --plan' });
+  const duringPreview = pluginRefs(repo);
+  const outcome = await handler({ agent: { id: sessionId }, rawInput: '--gc --keep 2' });
+  const after = pluginRefs(repo);
+  const listed = await handler({ agent: { id: sessionId }, rawInput: '--list' });
+  fs.rmSync(repo, { recursive: true, force: true });
+  return { before, duringPreview, after, preview, outcome, listed, warnings };
+};
+
+await harness('the collection harness', collectionOnce, (value) => {
+  const previewText = String(value.preview?.text ?? '');
+  const outcomeText = String(value.outcome?.text ?? '');
+  const listedText = String(value.listed?.text ?? '');
+  check('four turns produce four snapshot refs', value.before.length === 4, JSON.stringify(value.before));
+  check('the collection preview changes no ref', same(value.before, value.duringPreview), JSON.stringify(value.duringPreview));
+  check('the collection preview counts the aged refs', previewText.includes('2 条可回收的 ref'), previewText);
+  check('the collection keeps the two newest refs', value.after.length === 2, JSON.stringify(value.after));
+  check(
+    'the oldest refs are the ones that went',
+    !value.after.some((name) => name.endsWith('/turn-1')) && !value.after.some((name) => name.endsWith('/turn-2')),
+    JSON.stringify(value.after),
+  );
+  check(
+    'the newest refs survived',
+    value.after.some((name) => name.endsWith('/turn-3')) && value.after.some((name) => name.endsWith('/turn-4')),
+    JSON.stringify(value.after),
+  );
+  check('the report names what it removed', outcomeText.includes('已回收 2 条过期快照 ref'), outcomeText);
+  check('the report points at git gc for the bytes', outcomeText.includes('git gc --prune=now'), outcomeText);
+  check('the list no longer offers a pruned turn', !listedText.includes('第 1 轮'), listedText);
+  check('the list still offers the retained turns', listedText.includes('第 3 轮'), listedText);
+  check('the collection harness logged no snapshot warning', value.warnings.length === 0, JSON.stringify(value.warnings));
+});
+
+/**
+ * 每轮落盘后顺手丢掉窗口外最老的一条 —— 不需要先跑一次 `--gc`。
+ *
+ * 夹具把轮次直接推到 500，于是窗口外的边界是 300：这正是真实用法里
+ * "老快照被新一轮顶掉"的形状，而不用真的跑 200 轮。
+ */
+const windowOnce = async () => {
+  const sessionId = 'session-window';
+  const repo = seedRepo({ prefix: 'dsh-revert-window-', seed: { 'f.txt': 'v0\n' } });
+  const tree = git(['write-tree'], repo).trim();
+  const prefix = `refs/dsh/revert-files/${refPart(sessionId)}`;
+  git(['update-ref', `${prefix}/turn-300`, tree], repo);
+  git(['update-ref', `${prefix}/turn-400`, tree], repo);
+  const { session } = fakeSession({ sessionId, cwd: repo, mode: 'plain' });
+  const { ctx, handlers, warnings } = makeContext({ sessionId, session });
+  apply(ctx);
+  handlers.get('session/event')(session, { type: 'turn/start', seq: 0, time: 0, data: { turn: 500 } });
+  await waitForTurnRef(repo, 500, warnings);
+  // 滑动窗口是后台的：轮询等它落地，而不是假设它已经完成。
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline && pluginRefs(repo).some((name) => name.endsWith('/turn-300'))) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  const names = pluginRefs(repo);
+  fs.rmSync(repo, { recursive: true, force: true });
+  return { names, warnings };
+};
+
+await harness('the sliding-window harness', windowOnce, (value) => {
+  check('the snapshot outside the window is dropped', !value.names.some((name) => name.endsWith('/turn-300')), JSON.stringify(value.names));
+  check('the snapshot inside the window stays', value.names.some((name) => name.endsWith('/turn-400')), JSON.stringify(value.names));
+  check('the new snapshot landed', value.names.some((name) => name.endsWith('/turn-500')), JSON.stringify(value.names));
+  check('the sliding-window harness logged no snapshot warning', value.warnings.length === 0, JSON.stringify(value.warnings));
+});
+
+/**
+ * 孤儿私有索引：没有任何快照指向它、而且超过一天没被动过。
+ *
+ * 夹具同时摆出三种文件：一个老的孤儿（该删）、一个刚出现的无主索引
+ * （可能是别的会话正在进行的快照，不能删）、以及本会话自己的索引
+ * （正在用，不能删）。
+ */
+const orphanIndexOnce = async () => {
+  const sessionId = 'session-orphan';
+  const repo = seedRepo({ prefix: 'dsh-revert-orphan-', seed: { 'f.txt': 'v0\n' } });
+  const { session } = fakeSession({ sessionId, cwd: repo, mode: 'plain' });
+  const { ctx, handlers, commands, warnings } = makeContext({ sessionId, session });
+  apply(ctx);
+  handlers.get('session/event')(session, { type: 'turn/start', seq: 0, time: 0, data: { turn: 1 } });
+  await waitForTurnRef(repo, 1, warnings);
+  const gitDir = path.join(repo, '.git');
+  const dead = path.join(gitDir, `dsh-revert-files.index.${refPart('session-long-gone')}`);
+  const fresh = path.join(gitDir, `dsh-revert-files.index.${refPart('session-just-opened')}`);
+  const mine = path.join(gitDir, `dsh-revert-files.index.${refPart(sessionId)}`);
+  fs.writeFileSync(dead, '');
+  fs.writeFileSync(fresh, '');
+  const old = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(dead, old, old);
+  const handler = commands.find((definition) => definition.name === COMMAND)?.handler;
+  const preview = await handler({ agent: { id: sessionId }, rawInput: '--gc --plan' });
+  const previewKept = fs.existsSync(dead);
+  const outcome = await handler({ agent: { id: sessionId }, rawInput: '--gc' });
+  const result = {
+    deadGone: !fs.existsSync(dead),
+    freshKept: fs.existsSync(fresh),
+    mineKept: fs.existsSync(mine),
+    previewKept,
+    previewText: String(preview?.text ?? ''),
+    outcomeText: String(outcome?.text ?? ''),
+    warnings,
+  };
+  fs.rmSync(repo, { recursive: true, force: true });
+  return result;
+};
+
+await harness('the orphan-index harness', orphanIndexOnce, (value) => {
+  check('the preview lists the orphan index', value.previewText.includes('孤儿私有索引'), value.previewText);
+  check('the preview deletes no index', value.previewKept === true, String(value.previewKept));
+  check('the orphan index is removed', value.deadGone === true, value.outcomeText);
+  check('a brand-new indexless session keeps its index', value.freshKept === true, value.outcomeText);
+  check('the live private index is untouched', value.mineKept === true, value.outcomeText);
+  check('the report counts the removed index', value.outcomeText.includes('1 个孤儿私有索引'), value.outcomeText);
+  check('the orphan-index harness logged no snapshot warning', value.warnings.length === 0, JSON.stringify(value.warnings));
+});
+
+// --- 回收参数的拒绝路径 ---------------------------------------------------
+const gcRefusals = async () => {
+  const sessionId = 'session-gc-refuse';
+  const { session } = fakeSession({ sessionId, cwd: os.tmpdir(), mode: 'plain' });
+  const { ctx, commands } = makeContext({ sessionId, session });
+  apply(ctx);
+  const handler = commands.find((definition) => definition.name === COMMAND)?.handler;
+  const run = (rawInput) => handler({ agent: { id: sessionId }, rawInput });
+  return {
+    zero: await run('--gc --keep 0'),
+    pruneAlone: await run('--prune'),
+    mixed: await run('--gc --turn 1'),
+    badKeep: await run('--gc --keep abc'),
+  };
+};
+
+await harness('the collection-refusal harness', gcRefusals, (value) => {
+  check('--keep 0 is refused', value.zero?.kind === 'error' && value.zero.text.includes('大于 0'), JSON.stringify(value.zero));
+  check('--prune alone is refused', value.pruneAlone?.kind === 'error' && value.pruneAlone.text.includes('--gc'), JSON.stringify(value.pruneAlone));
+  check('--gc with a turn is refused', value.mixed?.kind === 'error', JSON.stringify(value.mixed));
+  check('a non-numeric --keep is refused', value.badKeep?.kind === 'error', JSON.stringify(value.badKeep));
+});
+
+/**
+ * 会话被删掉之后，它留下的快照没有第二个人能用了：`/revert` 需要那份
+ * 会话日志，而日志已经不在。夹具摆出三个命名空间 —— 自己的、一个已经
+ * 不存在的会话、一个仍然活着的其他会话 —— 只有中间那个该被整段收掉。
+ */
+const sweepOnce = async () => {
+  const sessionId = 'session-sweep';
+  const alive = 'session-alive-elsewhere';
+  const gone = 'session-deleted-long-ago';
+  const repo = seedRepo({ prefix: 'dsh-revert-sweep-', seed: { 'f.txt': 'v0\n' } });
+  const tree = git(['write-tree'], repo).trim();
+  for (const [id, turns] of [[sessionId, [1]], [alive, [1, 2]], [gone, [3, 4]]]) {
+    for (const turn of turns) git(['update-ref', `refs/dsh/revert-files/${refPart(id)}/turn-${turn}`, tree], repo);
+  }
+  const gitDir = path.join(repo, '.git');
+  const old = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
+  const deadIndex = path.join(gitDir, `dsh-revert-files.index.${refPart(gone)}`);
+  const aliveIndex = path.join(gitDir, `dsh-revert-files.index.${refPart(alive)}`);
+  fs.writeFileSync(deadIndex, '');
+  fs.writeFileSync(aliveIndex, '');
+  fs.utimesSync(deadIndex, old, old);
+
+  const { session } = fakeSession({ sessionId, cwd: repo, mode: 'plain' });
+  const services = {
+    sessionPersistence: {
+      async list() {
+        return [{ header: { id: sessionId } }, { header: { id: alive } }];
+      },
+    },
+  };
+  const { ctx, commands, warnings } = makeContext({ sessionId, session, services });
+  apply(ctx);
+  const handler = commands.find((definition) => definition.name === COMMAND)?.handler;
+  const preview = await handler({ agent: { id: sessionId }, rawInput: '--gc --plan' });
+  const duringPreview = pluginRefs(repo);
+  const outcome = await handler({ agent: { id: sessionId }, rawInput: '--gc' });
+  const names = pluginRefs(repo);
+  const result = {
+    duringPreview,
+    names,
+    deadIndexGone: !fs.existsSync(deadIndex),
+    aliveIndexKept: fs.existsSync(aliveIndex),
+    previewText: String(preview?.text ?? ''),
+    outcomeText: String(outcome?.text ?? ''),
+    warnings,
+  };
+  fs.rmSync(repo, { recursive: true, force: true });
+  return result;
+};
+
+await harness('the deleted-session harness', sweepOnce, (value) => {
+  check('the preview names the dead session sweep', value.previewText.includes('会话已经不存在'), value.previewText);
+  check('the preview deletes nothing', value.duringPreview.length === 5, JSON.stringify(value.duringPreview));
+  check(
+    'every ref of the deleted session is gone',
+    !value.names.some((name) => name.includes(refPart('session-deleted-long-ago'))),
+    JSON.stringify(value.names),
+  );
+  check(
+    'a live session elsewhere keeps its snapshots',
+    value.names.filter((name) => name.includes(refPart('session-alive-elsewhere'))).length === 2,
+    JSON.stringify(value.names),
+  );
+  check('the caller keeps its own snapshot', value.names.some((name) => name.includes(refPart('session-sweep'))), JSON.stringify(value.names));
+  check('the deleted session index is cleaned in the same pass', value.deadIndexGone === true, value.outcomeText);
+  check('the live session index is kept', value.aliveIndexKept === true, value.outcomeText);
+  check('the report states the sweep', value.outcomeText.includes('快照被整段回收'), value.outcomeText);
+  check('the deleted-session harness logged no snapshot warning', value.warnings.length === 0, JSON.stringify(value.warnings));
+});
+
+/**
+ * 删除会话时，它留在仓库里的快照要跟着走。
+ *
+ * 夹具里那个会话在仓库中留了两条 ref 与一份私有索引；删除之后它们必须
+ * 都不在了，而同仓库里**载体会话**的快照必须原样留着 —— 删除一个会话
+ * 不能顺手删掉别人的历史。
+ */
+const deleteSnapshotsOnce = async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-delete-refs-'));
+  const repo = seedRepo({ prefix: 'dsh-delete-refs-repo-', seed: { 'f.txt': 'v0\n' } });
+  const target = 'session-delete-with-refs';
+  const carrier = 'session-delete-carrier';
+  const tree = git(['write-tree'], repo).trim();
+  for (const turn of [1, 2]) git(['update-ref', `refs/dsh/revert-files/${refPart(target)}/turn-${turn}`, tree], repo);
+  git(['update-ref', `refs/dsh/revert-files/${refPart(carrier)}/turn-1`, tree], repo);
+  const targetIndex = path.join(repo, '.git', `dsh-revert-files.index.${refPart(target)}`);
+  fs.writeFileSync(targetIndex, '');
+
+  const sessionDir = path.join(home, 'sessions', 'x', target);
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const log = path.join(sessionDir, 'session.v4.jsonl.zstd');
+  fs.writeFileSync(log, 'log bytes');
+  const services = {
+    sessionPersistence: {
+      root: path.join(home, 'sessions'),
+      async stat(id) {
+        return id === target ? { header: { id, cwd: repo }, location: { kind: 'jsonl', path: log } } : undefined;
+      },
+      async list() {
+        return [];
+      },
+    },
+    workspaceRegistry: {
+      unarchiveSession: async () => {},
+      unpinSession: async () => {},
+      resolveByPath: async () => undefined,
+    },
+    storage: { backend: { names: () => [], get: () => undefined } },
+  };
+  const { ctx, commands, warnings } = makeContext({ sessionId: carrier, session: {}, services });
+  apply(ctx);
+  const handler = commands.find((definition) => definition.name === DELETE_COMMAND)?.handler;
+  const outcome = await handler({ agent: { id: carrier }, rawInput: `--id ${target}` });
+  const names = pluginRefs(repo);
+  const result = {
+    names,
+    targetIndexGone: !fs.existsSync(targetIndex),
+    text: String(outcome?.text ?? ''),
+    kind: outcome?.kind,
+    warnings,
+  };
+  fs.rmSync(repo, { recursive: true, force: true });
+  fs.rmSync(home, { recursive: true, force: true });
+  return result;
+};
+
+await harness('the deleted-session-snapshot harness', deleteSnapshotsOnce, (value) => {
+  check('the deletion succeeds', value.kind === 'success', JSON.stringify(value));
+  check(
+    'the deleted session has no refs left',
+    !value.names.some((name) => name.includes(refPart('session-delete-with-refs'))),
+    JSON.stringify(value.names),
+  );
+  check(
+    "the caller's snapshots are untouched",
+    value.names.some((name) => name.includes(refPart('session-delete-carrier'))),
+    JSON.stringify(value.names),
+  );
+  check('the deleted session private index is gone', value.targetIndexGone === true, value.text);
+  check('the report mentions the snapshot cleanup', value.text.includes('快照 ref'), value.text);
+  check('the deleted-session-snapshot harness logged no snapshot warning', value.warnings.length === 0, JSON.stringify(value.warnings));
 });
 
 report();

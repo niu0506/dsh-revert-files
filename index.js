@@ -6,7 +6,9 @@
  * 一个 tree 对象，使用仓库 Git 目录下的私有索引，因此
  * 用户真实的索引、HEAD 和分支永远不会被碰。该快照由
  * `refs/dsh/revert-files/<session>/turn-<n>` 固定住，所以 `git gc` 无法
- * 剪掉它。恢复就是对那棵树执行 `git read-tree --reset -u`：工作区
+ * 剪掉它 —— 正因如此，ref 是**有限窗口**（每会话最近 200 轮），新的一轮
+ * 落下时会丢掉窗口外最老的那条，`/revert --gc` 则扫全场并清掉孤儿私有
+ * 索引。恢复就是对那棵树执行 `git read-tree --reset -u`：工作区
  * 精确回到该轮开始前持有的那些字节，包括那一轮
  * 删除的文件，而那一轮新建的文件会被删除。
  *
@@ -34,7 +36,7 @@
  */
 
 import crypto from 'node:crypto';
-import { rm, stat } from 'node:fs/promises';
+import { readdir, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 
 /** 本插件缺失就无法工作的服务。 */
@@ -135,6 +137,26 @@ const MAX_LISTED_TURNS = 30;
 const MAX_LISTED_FILES = 20;
 /** 一次回滚最多可隐藏的轮次数，作为与浏览器半边共享的失控保护。 */
 const MAX_HIDDEN_TURNS = 1000;
+/**
+ * 每个会话保留的最近轮次快照数。
+ *
+ * 快照 ref 只增不删的话，一个长期使用的会话会随每一轮长出一条 ref，
+ * 而 ref 会把它的 tree/blob 固定在对象库里 —— `git gc` 剪不到，磁盘
+ * 只涨不落。所以快照是有限窗口：新的一轮落下时顺手丢掉窗口之外最老的
+ * 那一条。窗口比"会用到"的深度宽得多，代价只是更早的轮次不再可回退。
+ */
+const MAX_SNAPSHOT_TURNS = 200;
+/** 每个会话保留的反悔点数。反悔只在刚回退完之后有用，留几个就够了。 */
+const MAX_UNDO_POINTS = 5;
+/** 私有索引在 Git 目录里的文件名前缀：`<gitDir>/dsh-revert-files.index.<会话>`。 */
+const INDEX_PREFIX = 'dsh-revert-files.index.';
+/**
+ * 一份私有索引在多久没被动过之后才算孤儿。
+ *
+ * 没有 ref 不一定意味着它是垃圾：一次正在进行的快照会先建索引、后落 ref，
+ * 而别的会话可能正在同一个仓库里跑。所以刚创建的文件一律放过。
+ */
+const ORPHAN_INDEX_AGE_MS = 24 * 60 * 60 * 1000;
 
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -148,6 +170,14 @@ const isRecord = (value) => typeof value === 'object' && value !== null && !Arra
  * @returns {boolean} 它是大于 0 的安全整数时为 true。
  */
 const isPositiveTurn = (value) => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+
+/**
+ * 一份清单里某一类条目的数量：预览要分别说"多少轮快照"和"多少个反悔点"。
+ * @param {Array<{kind: string}>} items - 条目。
+ * @param {'turn'|'undo'} kind - 要数的种类。
+ * @returns {number} 数量。
+ */
+const countKind = (items, kind) => items.filter((item) => item.kind === kind).length;
 
 /** @param {unknown} error @returns {string} */
 const errorCode = (error) => {
@@ -331,7 +361,7 @@ export function apply(ctx) {
    * 受会话沙箱策略的限制。
    * @param {string} sessionId - 所属会话，用于沙箱策略。
    * @param {string[]} args - 共享前缀之后的参数。
-   * @param {{cwd?: string, env?: Record<string, string|undefined>}} [options] - 工作目录与环境覆盖。
+   * @param {{cwd?: string, env?: Record<string, string|undefined>, stdin?: string}} [options] - 工作目录、环境与要写进子进程 stdin 的字节。
    * @returns {Promise<{code: number|null, stdout: string, stderr: string, truncated: boolean}>} 退出情况与收集到的输出；
    *   `truncated` 为 true 时 stdout/stderr 只是保留的尾部，不是完整输出。
    */
@@ -357,7 +387,9 @@ export function apply(ctx) {
         signal: controller.signal,
         graceMs: 5_000,
         stdio: {
-          stdin: 'ignore',
+          // 批量删除 ref 走 `update-ref --stdin`：一次事务覆盖全部删除，
+          // 批里只要有一条对不上旧值就整批不动，而不是删掉一半。
+          stdin: typeof options.stdin === 'string' ? { data: options.stdin } : 'ignore',
           stdout: { maxBytes: MAX_OUTPUT_BYTES },
           stderr: { maxBytes: MAX_OUTPUT_BYTES },
         },
@@ -467,8 +499,7 @@ export function apply(ctx) {
   };
 
   /** 解析出该会话工作目录所在的检出。 */
-  const discoverRepo = async (sessionId) => {
-    const cwd = cwdOf(sessionId);
+  const discoverRepoAt = async (sessionId, cwd) => {
     if (typeof cwd !== 'string' || cwd === '') throw new Error('NO_WORKING_DIRECTORY');
     const top = await runGit(sessionId, ['rev-parse', '--show-toplevel'], { cwd });
     if (top.code !== 0) throw new Error(`NOT_A_GIT_REPOSITORY: ${firstLine(top.stderr)}`);
@@ -489,9 +520,16 @@ export function apply(ctx) {
       sparse: (await runGit(sessionId, ['config', '--bool', 'core.sparseCheckout'], { cwd: root })).stdout.trim() === 'true',
       // Git 目录内的私有索引：用户自己的索引、HEAD
       // 和分支永远不会被读写。
-      index: path.join(gitDir, `dsh-revert-files.index.${refPart(sessionId)}`),
+      index: path.join(gitDir, `${INDEX_PREFIX}${refPart(sessionId)}`),
     };
   };
+
+  /**
+   * 解析会话自己的工作目录所在的仓库。
+   * @param {string} sessionId - 所属会话。
+   * @returns {Promise<object>} 已解析的仓库。
+   */
+  const discoverRepo = async (sessionId) => await discoverRepoAt(sessionId, cwdOf(sessionId));
 
   /**
    * 丢弃某个会话所有以仓库为作用域的缓存。会话的工作
@@ -532,15 +570,18 @@ export function apply(ctx) {
     return state.repoPromise;
   };
 
+  /** @returns {string} 一个会话在 `REF_ROOT` 下的命名空间。 */
+  const namespaceOf = (sessionId) => `${REF_ROOT}/${refPart(sessionId)}`;
+
   /** @returns {string} 某一轮已固定的快照 ref。 */
-  const refFor = (sessionId, turn) => `${REF_ROOT}/${refPart(sessionId)}/turn-${turn}`;
+  const refFor = (sessionId, turn) => `${namespaceOf(sessionId)}/turn-${turn}`;
 
   /**
    * 回退前落下的反悔点。它与 `turn-…` 分开命名，因此绝不会被
    * `ensureSnapshot` 当成某一轮的前像，也不会挡住下一轮自己的快照。
    * @returns {string} 某个反悔令牌对应的 ref。
    */
-  const undoRefFor = (sessionId, token) => `${REF_ROOT}/${refPart(sessionId)}/undo-${token}`;
+  const undoRefFor = (sessionId, token) => `${namespaceOf(sessionId)}/undo-${token}`;
 
   /** 把当前工作区捕获成一个已固定的 tree 对象。 */
   const takeSnapshot = async (sessionId, turn) => {
@@ -573,6 +614,11 @@ export function apply(ctx) {
     // 已经离开的那个仓库；把它缓存下来会让之后的回退
     // 拿到一个陌生对象，仿佛它是当前检出的快照。
     if (state.repoGeneration === generation) state.snapshots.set(turn, sha);
+    // 滑动窗口：新的一轮落下之后，把窗口外最老的那条快照丢掉。
+    // 不这样做的话，ref 会随每一轮无限增长，而 ref 固定的对象 `git gc`
+    // 剪不到 —— 磁盘只涨不落。失败不影响这一轮：快照已经落盘，
+    // 回收只是下一轮的事。
+    void pruneAgedSnapshot(sessionId, turn, repo).catch(() => undefined);
     return sha;
   };
 
@@ -634,10 +680,11 @@ export function apply(ctx) {
    */
   const snapshotTurns = async (sessionId) => {
     const repo = await repoFor(sessionId);
-    // 单次有界查询：ref 从不被剪除，所以列出整个
-    // `REF_ROOT` 会随着每个曾在此运行过的会话增长。
+    // 单次有界查询：每个会话只保留最近若干轮，但**会话数**仍会随历史
+    // 增长，所以列出整个 `REF_ROOT` 只能用于显式回收，不能挂在每轮的
+    // 热路径上（滑动窗口只删一条，见 `pruneAgedSnapshot`）。
     const turns = new Set();
-    const prefix = `${REF_ROOT}/${refPart(sessionId)}/`;
+    const prefix = `${namespaceOf(sessionId)}/`;
     const result = await gitOk(sessionId, ['for-each-ref', '--format=%(refname)', prefix], { cwd: repo.root });
     for (const line of result.stdout.split(/\r?\n/)) {
       const name = line.trim();
@@ -653,6 +700,368 @@ export function apply(ctx) {
       if (isPositiveTurn(turn)) turns.add(turn);
     }
     return [...turns].sort((left, right) => left - right);
+  };
+
+  /**
+   * `git for-each-ref --format=%(refname) %(objectname)` 的一行一条。
+   * 形状不对的行整条丢掉：回收要的是"能精确核对旧值的 ref"，读错一行的
+   * 后果是删错东西。
+   * @param {string} stdout - 命令输出。
+   * @returns {Array<{name: string, sha: string}>} 解析后的 ref。
+   */
+  const parseRefPairs = (stdout) => {
+    const pairs = [];
+    for (const line of stdout.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed === '') continue;
+      const space = trimmed.indexOf(' ');
+      if (space <= 0) continue;
+      const name = trimmed.slice(0, space);
+      const sha = trimmed.slice(space + 1).trim();
+      if (sha === '') continue;
+      pairs.push({ name, sha });
+    }
+    return pairs;
+  };
+
+  /** 一个 ref 前缀下的全部 ref。 */
+  const refsUnder = async (sessionId, repo, pattern) => {
+    const result = await gitOk(sessionId, ['for-each-ref', '--format=%(refname) %(objectname)', pattern], {
+      cwd: repo.root,
+    });
+    return parseRefPairs(result.stdout);
+  };
+
+  /**
+   * 整个 `REF_ROOT` 下的 ref，按会话命名空间分组。
+   *
+   * 这份清单必须完整：少读一条就等于漏回收一条，而多读一条已经不存在
+   * 的 ref 会让整批 `update-ref` 删除失败。截断在 `gitOk` 里已经是异常，
+   * 所以这里不会拿半份清单去删东西。
+   * @param {string} sessionId - 发起查询的会话（决定在哪个仓库里跑）。
+   * @returns {Promise<Map<string, {turns: Array<{name: string, turn: number, sha: string}>, undos: Array<{name: string, token: number, sha: string}>}>>} 分组后的 ref。
+   */
+  const snapshotNamespaces = async (sessionId) => {
+    const repo = await repoFor(sessionId);
+    const head = `${REF_ROOT}/`;
+    const namespaces = new Map();
+    for (const { name, sha } of await refsUnder(sessionId, repo, REF_ROOT)) {
+      if (!name.startsWith(head)) continue;
+      const rest = name.slice(head.length);
+      const slash = rest.lastIndexOf('/');
+      if (slash <= 0) continue;
+      const namespace = rest.slice(0, slash);
+      const leaf = rest.slice(slash + 1);
+      let entry = namespaces.get(namespace);
+      if (entry === undefined) {
+        entry = { turns: [], undos: [] };
+        namespaces.set(namespace, entry);
+      }
+      const turn = /^turn-([1-9][0-9]*)$/.exec(leaf);
+      const undo = /^undo-([1-9][0-9]*)$/.exec(leaf);
+      if (turn !== null) entry.turns.push({ name, turn: Number(turn[1]), sha });
+      else if (undo !== null) entry.undos.push({ name, token: Number(undo[1]), sha });
+      // 形状之外的名字（更早的命名方案、手工造的 ref）不归本插件回收。
+    }
+    return namespaces;
+  };
+
+  /**
+   * 保留窗口之外、应当被回收的 ref：最老的若干轮快照与最旧的反悔点。
+   * @param {Map<string, {turns: Array<object>, undos: Array<object>}>} namespaces - 分组后的 ref。
+   * @param {number} keepTurns - 每个会话保留的轮次数。
+   * @param {number} keepUndos - 每个会话保留的反悔点数。
+   * @returns {Array<{namespace: string, name: string, sha: string, kind: 'turn'|'undo', turn?: number, token?: number}>} 待删的 ref。
+   */
+  const agedSnapshotRefs = (namespaces, keepTurns, keepUndos) => {
+    const aged = [];
+    for (const [namespace, entry] of namespaces) {
+      const turns = [...entry.turns].sort((left, right) => left.turn - right.turn);
+      const undos = [...entry.undos].sort((left, right) => left.token - right.token);
+      for (const item of turns.slice(0, Math.max(0, turns.length - keepTurns))) {
+        aged.push({ namespace, kind: 'turn', ...item });
+      }
+      for (const item of undos.slice(0, Math.max(0, undos.length - keepUndos))) {
+        aged.push({ namespace, kind: 'undo', ...item });
+      }
+    }
+    return aged;
+  };
+
+  /** 一个命名空间在 ref 路径里的最后一段，也是它私有索引的文件名后缀。 */
+  const componentOf = (namespace) => namespace.slice(namespace.lastIndexOf('/') + 1);
+
+  /**
+   * 本机上仍然存在的会话，按 ref 命名空间那一套哈希表示。
+   *
+   * 只有它才能回答"这条 ref 属于一个还活着的会话，还是属于一个已经被
+   * 删掉的会话"。持久层缺席时返回 `undefined` —— 那种情况下回收只做窗口
+   * 裁剪，绝不因为"看起来没人要"就删掉整个会话的历史。
+   * @param {string} sessionId - 发起回收的会话（它自己一定算活着）。
+   * @returns {Promise<Set<string>|undefined>} 活着的命名空间组件；无法枚举时为 undefined。
+   */
+  const liveNamespaces = async (sessionId) => {
+    let persistence;
+    try {
+      persistence = ctx.get('sessionPersistence');
+    } catch {
+      return undefined;
+    }
+    if (persistence === undefined || typeof persistence.list !== 'function') return undefined;
+    let snapshots;
+    try {
+      snapshots = await persistence.list();
+    } catch {
+      return undefined;
+    }
+    if (!Array.isArray(snapshots)) return undefined;
+    const live = new Set([refPart(sessionId)]);
+    for (const entry of snapshots) {
+      const header = isRecord(entry?.header) ? entry.header : undefined;
+      const id = typeof header?.id === 'string' ? header.id : undefined;
+      if (id !== undefined && id !== '') live.add(refPart(id));
+    }
+    return live;
+  };
+
+  /**
+   * 一个已经没人认领的命名空间是否**够老**，老到可以整个回收。
+   *
+   * 判据是它私有索引的修改时间：那份文件只在某个会话真正往这个仓库里
+   * 落快照时被写过。文件不在也算老 —— 上一次回收已经把它当孤儿清掉了，
+   * 而它当时就已经超过 `ORPHAN_INDEX_AGE_MS`。这条时间的意义是让"别的
+   * profile 里还活着的会话""刚被删掉但用户可能想恢复备份的会话"有一天
+   * 的缓冲：一整段历史被删掉之后，`git gc` 一跑就再也拿不回来了。
+   * @param {{gitDir: string}} repo - 已解析的仓库。
+   * @param {string} namespace - 完整的 ref 命名空间。
+   * @returns {Promise<boolean>} 是否可以把它的 ref 全部回收。
+   */
+  const namespaceIsStale = async (repo, namespace) => {
+    try {
+      const info = await stat(path.join(repo.gitDir, `${INDEX_PREFIX}${componentOf(namespace)}`));
+      return Date.now() - info.mtimeMs >= ORPHAN_INDEX_AGE_MS;
+    } catch {
+      return true;
+    }
+  };
+
+  /**
+   * 滑动窗口：新的一轮落下之后，丢掉窗口外最老的那一条快照。
+   *
+   * 只删"这一条"而不是扫全场：每轮都列一遍 `REF_ROOT` 会把快照变成一次
+   * 额外的仓库扫描，而滑动窗口只需要知道最老的那条还该不该在。删不掉
+   * 也不影响这一轮 —— 快照已经落盘，丢掉的只是空间。
+   * @param {string} sessionId - 所属会话。
+   * @param {number} turn - 刚刚落下的轮次。
+   * @param {{root: string}} repo - 已解析的仓库。
+   * @returns {Promise<void>} 删除完成（那条 ref 本来就不存在时同样算完成）。
+   */
+  const pruneAgedSnapshot = async (sessionId, turn, repo) => {
+    const stale = turn - MAX_SNAPSHOT_TURNS;
+    if (!isPositiveTurn(stale)) return;
+    const result = await runGit(sessionId, ['update-ref', '-d', refFor(sessionId, stale)], { cwd: repo.root });
+    if (result.code === 0) stateFor(sessionId).snapshots.delete(stale);
+  };
+
+  /**
+   * Git 目录里已经没有任何快照指向的私有索引。
+   *
+   * 一个会话的 ref 全都没了以后，它的私有索引只是垃圾 —— 下一次快照会
+   * 重建一份。但"没有 ref"也可能是**正在进行的**快照（先建索引、后落
+   * ref），所以只有超过 `ORPHAN_INDEX_AGE_MS` 没被动过的文件才算孤儿：
+   * 删掉一份正在使用的索引会让那次 `git add` 失败。
+   * @param {{gitDir: string}} repo - 已解析的仓库。
+   * @param {Map<string, object>} namespaces - 仍然拥有 ref 的命名空间。
+   * @param {string} sessionId - 发起回收的会话。
+   * @returns {Promise<string[]>} 可删的绝对路径。
+   */
+  const orphanIndexFiles = async (repo, namespaces, sessionId) => {
+    const live = new Set();
+    for (const namespace of namespaces.keys()) live.add(namespace.slice(namespace.lastIndexOf('/') + 1));
+    live.add(refPart(sessionId));
+    let entries;
+    try {
+      entries = await readdir(repo.gitDir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const orphans = [];
+    const now = Date.now();
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.startsWith(INDEX_PREFIX)) continue;
+      const component = entry.name.slice(INDEX_PREFIX.length).replace(/\.(one|lock)$/, '');
+      if (live.has(component)) continue;
+      const absolute = path.join(repo.gitDir, entry.name);
+      try {
+        if (now - (await stat(absolute)).mtimeMs < ORPHAN_INDEX_AGE_MS) continue;
+      } catch {
+        continue;
+      }
+      orphans.push(absolute);
+    }
+    return orphans;
+  };
+
+  /**
+   * 预览里按会话列出的回收明细。
+   * @param {Array<object>} aged - 待删的 ref。
+   * @returns {string[]} 每个会话一行。
+   */
+  const describeAgedNamespaces = (aged) => {
+    const counts = new Map();
+    for (const item of aged) {
+      const entry = counts.get(item.namespace) ?? { turns: 0, undos: 0 };
+      if (item.kind === 'turn') entry.turns += 1;
+      else entry.undos += 1;
+      counts.set(item.namespace, entry);
+    }
+    const entries = [...counts.entries()];
+    const lines = [];
+    for (const [namespace, entry] of entries.slice(0, MAX_LISTED_TURNS)) {
+      const parts = [];
+      if (entry.turns > 0) parts.push(`${entry.turns} 轮快照`);
+      if (entry.undos > 0) parts.push(`${entry.undos} 个反悔点`);
+      lines.push(`  ${namespace.slice(`${REF_ROOT}/`.length)}：${parts.join('、')}`);
+    }
+    if (entries.length > MAX_LISTED_TURNS) {
+      lines.push(`  …另有 ${entries.length - MAX_LISTED_TURNS} 个会话也有过期快照。`);
+    }
+    return lines;
+  };
+
+  /**
+   * 回收过期快照 ref、孤儿私有索引，并可选地让 Git 真正释放对象。
+   *
+   * 删除与腾空间是两步：`update-ref -d` 只让对象变成不可达，字节仍然躺
+   * 在对象库里；`git gc --prune=now` 才把它们从磁盘上拿掉。所以删完
+   * 之后的报告不能说"已经腾出空间"。
+   * @param {string} sessionId - 发起回收的会话。
+   * @param {{keepTurns: number, keepUndos: number, plan: boolean, prune: boolean}} options - 保留窗口与模式。
+   * @returns {Promise<{kind: string, text: string}>} 报告。
+   */
+  const collectSnapshots = async (sessionId, options) => {
+    const repo = await repoFor(sessionId);
+    const namespaces = await snapshotNamespaces(sessionId);
+    // 按 ref 名去重：一个已被删除的会话，它的每一条 ref 都会先被窗口裁
+    // 一遍、再被整段收一遍，两条路径碰到同一条时只应删一次。
+    const pending = new Map();
+    for (const item of agedSnapshotRefs(namespaces, options.keepTurns, options.keepUndos)) {
+      pending.set(item.name, item);
+    }
+    // 会话被删掉之后，它留下的快照再也没有人能回退 —— 会话日志已经不在
+    // 了，`/revert --turn N` 连对话都找不到。这类命名空间整段回收，否则
+    // 仓库里的 ref 会随着"用过又删掉"的会话数量无限增长，而那正是用户
+    // 看到的"文件越来越多"。
+    const live = await liveNamespaces(sessionId);
+    const sweptNamespaces = [];
+    if (live !== undefined) {
+      for (const [namespace, entry] of namespaces) {
+        if (live.has(componentOf(namespace))) continue;
+        if (!(await namespaceIsStale(repo, namespace))) continue;
+        sweptNamespaces.push(namespace);
+        for (const item of entry.turns) pending.set(item.name, { namespace, kind: 'turn', ...item, dead: true });
+        for (const item of entry.undos) pending.set(item.name, { namespace, kind: 'undo', ...item, dead: true });
+      }
+    }
+    const sortKey = (item) =>
+      `${item.namespace}\u0000${item.kind === 'turn' ? '0' : '1'}\u0000${String(
+        item.kind === 'turn' ? item.turn : item.token,
+      ).padStart(16, '0')}`;
+    const aged = [...pending.values()].sort((left, right) => sortKey(left).localeCompare(sortKey(right)));
+    // 被整段回收的命名空间不再"持有 ref"，于是它的私有索引在同一趟里就
+    // 变成孤儿并被清掉 —— 不用等到下一次回收。
+    for (const namespace of sweptNamespaces) namespaces.delete(namespace);
+    const orphans = await orphanIndexFiles(repo, namespaces, sessionId);
+
+    if (options.plan) {
+      const lines = [`回收预览（未改动任何 ref 或文件；仓库 ${repo.root}）：`];
+      if (aged.length === 0 && orphans.length === 0) {
+        lines.push('  没有可回收的东西：所有会话都在保留窗口之内，也没有已删除会话的残留。');
+      } else {
+        lines.push(`  ${aged.length} 条可回收的 ref（${countKind(aged, 'turn')} 轮快照 / ${countKind(aged, 'undo')} 个反悔点）`);
+        lines.push(...describeAgedNamespaces(aged));
+        if (sweptNamespaces.length > 0) {
+          lines.push(`  其中 ${sweptNamespaces.length} 个会话已经不存在，它们的快照整段回收。`);
+        }
+        if (orphans.length > 0) {
+          lines.push(`  ${orphans.length} 个孤儿私有索引：`);
+          for (const absolute of orphans.slice(0, MAX_LISTED_FILES)) lines.push(`  ${absolute}`);
+          if (orphans.length > MAX_LISTED_FILES) lines.push(`  …另有 ${orphans.length - MAX_LISTED_FILES} 个未列出。`);
+        }
+      }
+      if (live === undefined) {
+        lines.push('  宿主没有提供会话清单，这次只看保留窗口，不会整段回收任何会话的快照。');
+      }
+      lines.push(`保留策略：每个会话最近 ${options.keepTurns} 轮快照、${options.keepUndos} 个反悔点。`);
+      return { kind: 'success', text: lines.join('\n') };
+    }
+
+    let deletedTurns = 0;
+    let deletedUndos = 0;
+    let removedIndexes = 0;
+    if (aged.length > 0) {
+      // 一条 `update-ref --stdin` 覆盖全部删除：每条 `delete` 都带上读到
+      // 的旧 sha，于是"这条 ref 已经不是我读到的那一个"会让整批失败，
+      // 而不是删掉别人的快照。事务的原子性正好是想要的语义。
+      const script = aged.map((item) => `delete ${item.name} ${item.sha}`).join('\n');
+      try {
+        await gitOk(sessionId, ['update-ref', '--stdin'], { cwd: repo.root, stdin: `${script}\n` });
+      } catch (error) {
+        return { kind: 'error', text: `回收失败，没有删除任何 ref：${errorCode(error)}。` };
+      }
+      const mine = namespaceOf(sessionId);
+      for (const item of aged) {
+        if (item.kind === 'turn') {
+          deletedTurns += 1;
+          // 内存缓存必须跟着走：留着它，`--turn` 之外的地方还会把一条
+          // 已经被删掉的树当成快照，而只要有人跑一次 `git gc`，那棵树
+          // 就不在了 —— 报错会出现在离原因很远的地方。
+          if (item.namespace === mine) stateFor(sessionId).snapshots.delete(item.turn);
+        } else {
+          deletedUndos += 1;
+        }
+      }
+    }
+    for (const absolute of orphans) {
+      try {
+        await rm(absolute, { force: true });
+        removedIndexes += 1;
+      } catch {
+        // 孤儿索引只有几百字节，删不掉不值得让整次回收失败。
+      }
+    }
+
+    const removed = deletedTurns + deletedUndos;
+    const lines = [];
+    if (removed === 0 && removedIndexes === 0) {
+      lines.push(
+        `没有可回收的快照：每个会话都在保留窗口之内（${options.keepTurns} 轮快照 / ${options.keepUndos} 个反悔点）。`,
+      );
+    } else {
+      lines.push(
+        `已回收 ${deletedTurns} 条过期快照 ref、${deletedUndos} 个过期反悔点、${removedIndexes} 个孤儿私有索引（仓库 ${repo.root}）。`,
+      );
+      if (sweptNamespaces.length > 0) {
+        lines.push(
+          `  其中 ${sweptNamespaces.length} 个会话已经不存在，它们的快照被整段回收：${sweptNamespaces
+            .slice(0, MAX_LISTED_TURNS)
+            .map((namespace) => componentOf(namespace))
+            .join('、')}${sweptNamespaces.length > MAX_LISTED_TURNS ? ' 等' : ''}。`,
+        );
+      }
+    }
+    if (removed > 0) lines.push('  这些 ref 固定的对象要等 Git 回收之后才真正从磁盘消失。');
+    if (options.prune && removed > 0) {
+      try {
+        await gitOk(sessionId, ['gc', '--prune=now', '--quiet'], { cwd: repo.root });
+        lines.push('  已运行 git gc --prune=now，对象库随之收缩。');
+      } catch (error) {
+        lines.push(`  git gc 没能完成：${errorCode(error)}；ref 已经删掉了，稍后自己跑一次 git gc --prune=now 也一样。`);
+      }
+    } else if (removed > 0) {
+      lines.push('  想立刻腾出空间：/revert --gc --prune（会代跑一次 git gc --prune=now）。');
+    }
+    return { kind: 'success', text: lines.join('\n') };
   };
 
   /** 让私有索引与工作区保持同步。 */
@@ -1766,6 +2175,16 @@ export function apply(ctx) {
   const executeRequest = async (sessionId, request) => {
     try {
       return await withLock(stateFor(sessionId), async () => {
+        // 回收排在预览之前：`--gc --plan` 也是一种预览，只是它不是回退的
+        // 预览，走不了 `previewRequest` 那条"不动任何东西"的分支。
+        if (request.gc === true) {
+          return await collectSnapshots(sessionId, {
+            keepTurns: request.keep ?? MAX_SNAPSHOT_TURNS,
+            keepUndos: MAX_UNDO_POINTS,
+            plan: request.plan === true,
+            prune: request.prune === true,
+          });
+        }
         // 预览从不改变任何东西，所以它在任何恢复之前应答。
         if (request.plan) return await previewRequest(sessionId, request);
         if (request.list) return { kind: 'success', text: await listSnapshots(sessionId) };
@@ -2148,7 +2567,7 @@ export function apply(ctx) {
     if (inspection.directory !== undefined) lines.push(`目录：${inspection.directory}`);
     const size = formatBytes(inspection.sizeBytes);
     if (size !== undefined) lines.push(`会话日志：${size}`);
-    lines.push('同时清除工作区注册表中的归档、置顶与成员记录，以及该会话的投影缓存。');
+    lines.push('同时清除该会话的投影缓存、它在工作目录所在仓库里的回退快照 ref（refs/dsh/revert-files/…），以及工作区注册表中的归档、置顶与成员记录。');
     if (inspection.resident) {
       if (inspection.evictable) {
         lines.push(
@@ -2193,13 +2612,56 @@ export function apply(ctx) {
   };
 
   /**
+   * 丢掉这个会话留在仓库里的快照 ref 与私有索引。
+   *
+   * 会话日志一删，它的快照就再也没人能用了：`/revert --turn N` 要读那份
+   * 日志才能把对话一起回滚，而日志已经不在。继续留着只是把 tree/blob 钉
+   * 在对象库里，`git gc` 因此释放不了它们 —— 那正是"删了会话但仓库还
+   * 在长"的来源。所以删除会话时顺手把快照也删掉，比等
+   * `/revert --gc` 扫到它更及时（那条路要等一天才会认定它没人要）。
+   *
+   * 全程 best-effort：会话本身已经删掉了，快照清不掉不该把一次成功的
+   * 删除变成失败，所以结果用返回值说明，而不是抛异常。
+   * @param {object} inspection - 检查结果（用它的 `sessionId` 与 `cwd`）。
+   * @param {string} policySession - 用哪个会话的沙箱策略去跑 Git。
+   * @returns {Promise<{removed: number, repo?: string, failed?: string}>} 删了多少条 ref、在哪个仓库、以及失败原因。
+   */
+  const forgetSnapshots = async (inspection, policySession) => {
+    if (inspection.cwd === undefined) return { removed: 0 };
+    let repo;
+    try {
+      repo = await discoverRepoAt(policySession, inspection.cwd);
+    } catch {
+      // 目录已经不存在、或者它从来不是一个 Git 仓库：没有快照可删。
+      return { removed: 0 };
+    }
+    const namespace = namespaceOf(inspection.sessionId);
+    let refs;
+    try {
+      refs = (await refsUnder(policySession, repo, namespace)).filter(
+        (pair) => pair.name.startsWith(`${namespace}/`),
+      );
+    } catch (error) {
+      return { removed: 0, repo: repo.root, failed: errorCode(error) };
+    }
+    if (refs.length > 0) {
+      const script = refs.map((pair) => `delete ${pair.name} ${pair.sha}`).join('\n');
+      const result = await runGit(policySession, ['update-ref', '--stdin'], { cwd: repo.root, stdin: `${script}\n` });
+      if (result.code !== 0) return { removed: 0, repo: repo.root, failed: firstLine(result.stderr) };
+    }
+    // 私有索引没人再会用：它只是个几百字节的临时索引。
+    await rm(path.join(repo.gitDir, `${INDEX_PREFIX}${refPart(inspection.sessionId)}`), { force: true });
+    return { removed: refs.length, repo: repo.root };
+  };
+
+  /**
    * 永久移除一个会话：它的产物、它的投影检查点，以及
    * 每一条指向它的注册表记录，然后告诉已连接的浏览器半边列表
    * 变了。本进程实体化过的会话默认会被拒绝，因为它的写入者
    * 仍持有日志；`force` 先把它从本次运行中卸载，再删文件。
    * @param {string} sessionId - 要移除的会话。
-   * @param {{force?: boolean}} options - 是否卸载仍驻留的会话。
-   * @returns {Promise<{inspection: object, evicted: object|undefined}>} 本次移除所依据的检查结果，以及卸载做了什么。
+   * @param {{force?: boolean, policySession?: string}} options - 是否卸载仍驻留的会话，以及用哪个会话的沙箱策略跑 Git。
+   * @returns {Promise<{inspection: object, evicted: object|undefined, snapshots: object}>} 本次移除所依据的检查结果、卸载做了什么，以及快照清理结果。
    */
   const removeSession = async (sessionId, options = {}) => {
     let inspection = await inspectDeletion(sessionId);
@@ -2221,12 +2683,13 @@ export function apply(ctx) {
     if (inspection.directory !== undefined) await rm(inspection.directory, { recursive: true, force: true });
     for (const checkpoint of inspection.cachePaths) await rm(checkpoint, { force: true });
     await forgetSession(inspection);
+    const snapshots = await forgetSnapshots(inspection, options.policySession ?? inspection.sessionId);
     // 宿主广播的出厂事件。本插件自己的浏览器半边并不监听它 —— 那条
     // 菜单路径已经自己调用了 `sessions.refresh()`，这里发事件只是让
     // 其他监听者（以及将来的实现）也能知道这一行没了。持久层不再
     // 列出该会话，所以下一次列表基线也无法把这行带回来。
     ctx.emit('api-session/removed', sessionId);
-    return { inspection, evicted };
+    return { inspection, evicted, snapshots };
   };
 
   /**
@@ -2294,12 +2757,15 @@ export function apply(ctx) {
    * 回落：回退对对话是破坏性且不可恢复的，
    * 所以 `--turn abc` 绝不能悄悄回退当前轮次。
    * @param {unknown} line - 原始命令输入。
-   * @returns {{list: boolean, plan: boolean, turn?: number, seq?: number, index?: number, undo?: number, error?: string}} 请求。
+   * @returns {{list: boolean, plan: boolean, gc: boolean, prune: boolean, keep?: number, turn?: number, seq?: number, index?: number, undo?: number, error?: string}} 请求。
    */
   const parseCommandLine = (line) => {
     const request = {
       list: false,
       plan: false,
+      gc: false,
+      prune: false,
+      keep: undefined,
       turn: undefined,
       seq: undefined,
       index: undefined,
@@ -2312,7 +2778,19 @@ export function apply(ctx) {
       const value = tokens[position + 1];
       if (token === '--list') request.list = true;
       else if (token === '--plan' || token === '--dry-run') request.plan = true;
-      else if (token === '--undo') {
+      else if (token === '--gc') request.gc = true;
+      else if (token === '--prune') request.prune = true;
+      else if (token === '--keep') {
+        const parsed = countArgument(value);
+        if (parsed === undefined || parsed === 0) {
+          // 0 会把每一轮都删掉，包括正在进行的那一轮 —— 那不是回收，
+          // 那是把回退功能关掉。
+          request.error = '--keep 需要一个大于 0 的整数。';
+          return request;
+        }
+        request.keep = parsed;
+        position += 1;
+      } else if (token === '--undo') {
         const parsed = countArgument(value);
         if (parsed === undefined) {
           request.error = '--undo 需要一个反悔点令牌。';
@@ -2344,13 +2822,19 @@ export function apply(ctx) {
     if (request.undo !== undefined && (request.turn !== undefined || request.seq !== undefined)) {
       request.error = '--undo 不能与 --turn 或 --seq 一起使用。';
     }
+    if ((request.gc || request.prune || request.keep !== undefined) && (request.turn !== undefined || request.seq !== undefined || request.undo !== undefined || request.list)) {
+      request.error = '--gc 不能与 --turn、--seq、--undo、--list 一起使用。';
+    }
+    if (!request.gc && (request.prune || request.keep !== undefined)) {
+      request.error = '--prune 与 --keep 只对 --gc 有意义。';
+    }
     return request;
   };
 
   ctx.commands.register({
     name: COMMAND_NAME,
     description: '把工作区和对话恢复到某一轮对话开始前的状态（基于 Git 快照）',
-    input: { hint: '[--list] [--plan] [--turn N] [--seq N --index N] [--undo N]' },
+    input: { hint: '[--list] [--plan] [--turn N] [--seq N --index N] [--undo N] [--gc [--keep N] [--prune] [--plan]]' },
     async handler(invocation) {
       const sessionId = invocation.agent?.id;
       if (typeof sessionId !== 'string' || sessionId === '') {
@@ -2360,7 +2844,7 @@ export function apply(ctx) {
       if (request.error !== undefined) {
         return {
           kind: 'error',
-          text: `${request.error}\n用法：/revert [--list] [--plan] [--turn N] [--seq N --index N] [--undo N]`,
+          text: `${request.error}\n用法：/revert [--list] [--plan] [--turn N] [--seq N --index N] [--undo N] [--gc [--keep N] [--prune] [--plan]]`,
         };
       }
       const outcome = await executeRequest(sessionId, request);
@@ -2393,10 +2877,18 @@ export function apply(ctx) {
           const blocked = inspection.resident && (request.force !== true || !inspection.evictable);
           return { kind: blocked ? 'error' : 'success', text: describeDeletion(inspection, { force: request.force === true }) };
         }
-        const { inspection: removed, evicted } = await removeSession(request.sessionId, { force: request.force === true });
+        const { inspection: removed, evicted, snapshots } = await removeSession(request.sessionId, {
+          force: request.force === true,
+          policySession: carrierId,
+        });
         const lines = [`已永久删除会话 ${request.sessionId}。`];
         if (evicted !== undefined) lines.push('删除前已把这个会话从本次 DSH 运行中卸载。');
         if (removed.directory !== undefined) lines.push(`目录已移除：${removed.directory}`);
+        if (snapshots.removed > 0) {
+          lines.push(`顺带清掉了它在 ${snapshots.repo} 里的 ${snapshots.removed} 条快照 ref 与私有索引。`);
+        } else if (snapshots.failed !== undefined) {
+          lines.push(`它在 ${snapshots.repo} 里的快照没能清掉（${snapshots.failed}），之后可用 /revert --gc 补一次。`);
+        }
         return { kind: 'success', text: lines.join('\n') };
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
