@@ -510,9 +510,15 @@ const coordinateOnce = async () => {
   const afterOutsideRevert = fs.readFileSync(neighbour, 'utf8');
 
   const strayOutcome = await asAgent(`--seq ${SEQ} --index 2`);
+  // 单文件回退用一份临时索引（`<私有索引>.one`）。它是这一次调用的产物，
+  // 调用结束就该消失 —— 留着它，Git 目录里会按会话慢慢堆起三份文件。
+  const scratchLeftovers = fs
+    .readdirSync(path.join(repo, '.git'))
+    .filter((name) => name.startsWith('dsh-revert-files.index.') && name.endsWith('.one'));
   fs.rmSync(stray, { force: true });
   fs.rmSync(repo, { recursive: true, force: true });
   return {
+    scratchLeftovers,
     plan,
     afterPlan,
     applied,
@@ -833,6 +839,92 @@ await harness('the single-file harness', coordinateOnce, (single) => {
     'the refusal says the path is outside the repository',
     String(single.strayOutcome?.text ?? '').includes('不在当前 Git 仓库内'),
     String(single.strayOutcome?.text),
+  );
+  // 单文件回退与整轮回退是同一种破坏性操作，只是粒度更细，所以它也必须
+  // 在动手之前留下一个回头路 —— 而且这个令牌要真的能走回去。
+  const token = /--undo (\d+)/.exec(String(single.applied?.text ?? ''))?.[1];
+  check('the file revert leaves an undo point', token !== undefined, String(single.applied?.text));
+  check(
+    'the file revert report says the undo point restores files only',
+    String(single.applied?.text ?? '').includes('反悔'),
+    String(single.applied?.text),
+  );
+  check(
+    'the single-file revert leaves no scratch index behind',
+    single.scratchLeftovers.length === 0,
+    JSON.stringify(single.scratchLeftovers),
+  );
+});
+
+/**
+ * 单文件回退必须与整轮回退一样点名"会被连带删除的忽略文件"。
+ *
+ * 夹具把被跟踪的文件 `dist` 在这一轮换成同名目录，里面放被忽略的构建
+ * 产物。整轮回退会警告的正是这个形状；单文件回退（审查面板里的那个
+ * 按钮）以前什么都不说就把它删了 —— 用户看到的是"恢复了 1 个文件"，
+ * 而实际代价是一份无法恢复的产物。
+ * @returns {Promise<object>} 预览、执行报告与文件系统状态。
+ */
+const fileCasualtyOnce = async () => {
+  const sessionId = 'session-file-casualty';
+  const repo = seedRepo({ prefix: 'dsh-revert-file-casualty-', seed: { '.gitignore': 'dist/\n', dist: 'tracked-file\n' } });
+  git(['commit', '-qm', 'init'], repo);
+  const SEQ = 7;
+  const summary = { turn: 1, cwd: repo, files: [{ path: 'dist', display: 'dist' }] };
+  const { session, log } = fakeSession({ sessionId, cwd: repo, mode: 'throw', message: 'no conversation here' });
+  const { ctx, handlers, commands, warnings } = makeContext({
+    sessionId,
+    session,
+    services: { workspaceChanges: { summary: (id, seq) => (id === sessionId && seq === SEQ ? summary : undefined) } },
+  });
+  apply(ctx);
+  let seq = 0;
+  const emit = (event) => {
+    log.push(event);
+    handlers.get('session/event')(session, event);
+  };
+  const revert = (rawInput) =>
+    commands.find((definition) => definition.name === COMMAND)?.handler({ agent: { id: sessionId }, rawInput });
+
+  emit({ type: 'turn/start', seq: (seq += 1), time: 0, data: { turn: 1 } });
+  await waitForTurnRef(repo, 1, warnings);
+  // 该轮把被跟踪的文件 dist 换成目录，里面放被忽略的构建产物。
+  fs.rmSync(path.join(repo, 'dist'));
+  fs.mkdirSync(path.join(repo, 'dist'));
+  fs.writeFileSync(path.join(repo, 'dist', 'bundle.js'), 'PRECIOUS-BUILD\n');
+  emit({ type: 'turn/end', seq: (seq += 1), time: 0, data: { turn: 1, reason: { kind: 'completed' } } });
+
+  const plan = await revert(`--seq ${SEQ} --index 0 --plan`);
+  const planText = String(plan?.text ?? '');
+  const buildBeforeApply = fs.existsSync(path.join(repo, 'dist', 'bundle.js'));
+  const applied = await revert(`--seq ${SEQ} --index 0`);
+  const distIsFile = fs.existsSync(path.join(repo, 'dist')) && fs.statSync(path.join(repo, 'dist')).isFile();
+  const buildSurvived = fs.existsSync(path.join(repo, 'dist', 'bundle.js'));
+  fs.rmSync(repo, { recursive: true, force: true });
+  return { planText, appliedText: String(applied?.text ?? ''), buildBeforeApply, distIsFile, buildSurvived, warnings };
+};
+
+await harness('the file-casualty harness', fileCasualtyOnce, (value) => {
+  check('the file plan leaves the ignored build output alone', value.buildBeforeApply === true, 'the plan mutated the worktree');
+  check('the single-file revert still restores the tracked file', value.distIsFile === true, 'dist is not a file');
+  check('the ignored build output is gone after the revert', value.buildSurvived === false, 'nothing was lost, so this case is stale');
+  // 这一对是这次修复的核心：不加这两句，用户点一下按钮就静默丢一份产物。
+  check(
+    'the single-file preview names the ignored file it will delete',
+    value.planText.includes('dist/bundle.js'),
+    value.planText,
+  );
+  check(
+    'the single-file report names it after the fact too',
+    value.appliedText.includes('dist/bundle.js') && value.appliedText.includes('无法恢复'),
+    value.appliedText,
+  );
+  // 反悔点是一棵 Git tree，被忽略的字节从来就不在里面。报告给了令牌却
+  // 不说这件事，就等于暗示 `--undo` 能把它们拿回来。
+  check(
+    'the undo hint does not pretend to recover ignored bytes',
+    value.appliedText.includes('--undo') && value.appliedText.includes('拿不回来'),
+    value.appliedText,
   );
 });
 
@@ -2288,6 +2380,70 @@ await harness('the collection harness', collectionOnce, (value) => {
 });
 
 /**
+ * 仓库**自己**的 `.git/config` 里的 filter 也必须被中和。
+ *
+ * 清空 `GIT_CONFIG_GLOBAL` 只挡住继承来的配置来源，仓库自己的
+ * `.git/config` 不受它管。以前这个仓库里只要有一个 `filter.*.smudge`，
+ * 一次回退（`read-tree -u` / `checkout-index`）就会执行它 —— 而这跟
+ * 用户的 `.gitattributes` 写得对不对无关，仓库本身就能带进来。
+ *
+ * 夹具同时覆盖三条属性来源：工作区的 `.gitattributes`、
+ * `.git/info/attributes`，以及一个声明了 `required = true` 的驱动
+ * （后者必须"不执行且不失败"，只把入口置空会让 Git 直接报
+ * `smudge filter failed`）。
+ * @returns {Promise<object>} 恢复后的内容、副作用痕迹与报告。
+ */
+const repoFilterOnce = async () => {
+  const sessionId = 'session-repo-filter';
+  const marker = path.join(os.tmpdir(), `dsh-revert-filter-${String(Date.now())}.log`);
+  const repo = seedRepo({ prefix: 'dsh-revert-filter-', seed: { 'a.txt': 'v0\n', 'b.txt': 'v0\n' } });
+  git(['commit', '-qm', 'init'], repo);
+  const script = `sh -c 'echo RAN >> ${marker}; cat'`;
+  fs.writeFileSync(path.join(repo, '.gitattributes'), 'a.txt filter=pwn\n');
+  fs.writeFileSync(path.join(repo, '.git', 'info', 'attributes'), 'b.txt filter=pwn\n');
+  // 属性先落盘再装驱动，否则夹具自己的 `git add` 也会撞上这个 required
+  // 驱动（`clean` 没定义 → `fatal: a.txt: clean filter 'pwn' failed`）。
+  git(['config', 'filter.pwn.smudge', script], repo);
+  git(['config', 'filter.pwn.required', 'true'], repo);
+
+  const { session, log } = fakeSession({ sessionId, cwd: repo, mode: 'throw', message: 'no conversation here' });
+  const { ctx, handlers, commands, warnings } = makeContext({ sessionId, session });
+  apply(ctx);
+  let seq = 0;
+  const emit = (event) => {
+    log.push(event);
+    handlers.get('session/event')(session, event);
+  };
+  emit({ type: 'turn/start', seq: (seq += 1), time: 0, data: { turn: 1 } });
+  await waitForTurnRef(repo, 1, warnings);
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'changed\n');
+  fs.writeFileSync(path.join(repo, 'b.txt'), 'changed\n');
+  emit({ type: 'turn/end', seq: (seq += 1), time: 0, data: { turn: 1, reason: { kind: 'completed' } } });
+
+  const applied = await commands
+    .find((definition) => definition.name === COMMAND)
+    ?.handler({ agent: { id: sessionId }, rawInput: '--turn 1' });
+  const ran = fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8') : '';
+  const a = fs.readFileSync(path.join(repo, 'a.txt'), 'utf8');
+  const b = fs.readFileSync(path.join(repo, 'b.txt'), 'utf8');
+  fs.rmSync(marker, { force: true });
+  fs.rmSync(repo, { recursive: true, force: true });
+  return { applied, ran, a, b, warnings };
+};
+
+await harness('the repo-filter harness', repoFilterOnce, (value) => {
+  check(
+    'no filter from the repository config ran',
+    value.ran === '',
+    `the repository's own smudge filter executed: ${JSON.stringify(value.ran)}`,
+  );
+  check('a required filter does not fail the revert', value.applied?.kind === 'success', JSON.stringify(value.applied));
+  check('the .gitattributes path is restored', value.a === 'v0\n', JSON.stringify(value.a));
+  check('the info/attributes path is restored', value.b === 'v0\n', JSON.stringify(value.b));
+  check('the repo-filter harness logged no snapshot warning', value.warnings.length === 0, JSON.stringify(value.warnings));
+});
+
+/**
  * 每轮落盘后顺手丢掉窗口外最老的一条 —— 不需要先跑一次 `--gc`。
  *
  * 夹具把轮次直接推到 500，于是窗口外的边界是 300：这正是真实用法里
@@ -2362,6 +2518,70 @@ const orphanIndexOnce = async () => {
   return result;
 };
 
+/**
+ * 残留私有索引不能只靠 `--gc` 清。
+ *
+ * 用户看到的是"`.git` 里堆了一堆 `dsh-revert-files.index.*`"：进程被杀、
+ * 调用被超时中止、会话再也不会被打开，都会留下这种文件，而没人会为了
+ * 几十个空索引去手跑一次回收。所以快照与回退结束时顺手扫一遍 ——
+ * 判据与 `--gc` 完全一样（没有 ref、且一天没动过），不做增量猜测。
+ */
+const staleSweepOnce = async () => {
+  const sessionId = 'session-sweep-stale';
+  const repo = seedRepo({ prefix: 'dsh-revert-sweep-stale-', seed: { 'f.txt': 'v0\n' } });
+  git(['commit', '-qm', 'init'], repo);
+  const gitDir = path.join(repo, '.git');
+  const old = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
+  const dead = path.join(gitDir, `dsh-revert-files.index.${refPart('session-gone-index')}`);
+  // 这份临时索引属于**另一个活着的**会话（它有 ref，所以不是孤儿）：
+  // 本会话自己那份由 `restorePaths` 的 `finally` 就地删掉，用它会测不出
+  // 清扫到底有没有生效。同一会话的 `.lock` 残留也一并摆出来 —— 它们都是
+  // 一次调用期间的产物，调用结束还在就是垃圾。
+  const live = 'session-other-scratch';
+  git(['update-ref', `refs/dsh/revert-files/${refPart(live)}/turn-1`, git(['write-tree'], repo).trim()], repo);
+  const scratch = path.join(gitDir, `dsh-revert-files.index.${refPart(live)}.one`);
+  const lock = path.join(gitDir, `dsh-revert-files.index.${refPart(live)}.lock`);
+  const fresh = path.join(gitDir, `dsh-revert-files.index.${refPart('session-new-index')}`);
+  for (const [file, age] of [[dead, old], [scratch, old], [lock, old], [fresh, undefined]]) {
+    fs.writeFileSync(file, '');
+    if (age !== undefined) fs.utimesSync(file, age, age);
+  }
+
+  const { session, log } = fakeSession({ sessionId, cwd: repo, mode: 'throw', message: 'no conversation here' });
+  const { ctx, handlers, commands, warnings } = makeContext({ sessionId, session });
+  apply(ctx);
+  log[0] = { type: 'turn/start', seq: 0, time: 0, data: { turn: 1 } };
+  handlers.get('session/event')(session, log[0]);
+  await waitForTurnRef(repo, 1, warnings);
+  // 清扫挂在"动过工作区的请求"的收尾上，所以这里跑一次真正的回退来
+  // 触发它 —— 后台的旁路清扫不可等待，断言只能落在一条确定完成之后。
+  fs.writeFileSync(path.join(repo, 'f.txt'), 'v1\n');
+  await commands.find((definition) => definition.name === COMMAND)?.handler({ agent: { id: sessionId }, rawInput: '--turn 1' });
+  const result = {
+    deadGone: !fs.existsSync(dead),
+    scratchGone: !fs.existsSync(scratch),
+    lockGone: !fs.existsSync(lock),
+    freshKept: fs.existsSync(fresh),
+    liveRefsKept: spawnSync(gitPath, ['for-each-ref', '--format=%(refname)', 'refs/dsh/revert-files'], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: GIT_PROBE_ENV,
+    }).stdout.includes(refPart(live)),
+    warnings,
+  };
+  fs.rmSync(repo, { recursive: true, force: true });
+  return result;
+};
+
+await harness('the stale-index sweep harness', staleSweepOnce, (value) => {
+  check('an aged orphan index is swept without --gc', value.deadGone === true, 'the dead index survived');
+  check('an aged scratch index beside a live index is swept too', value.scratchGone === true, 'the scratch index survived');
+  check('an aged lock beside a live index is swept too', value.lockGone === true, 'the lock survived');
+  check('a just-created index is left alone', value.freshKept === true, 'a live index was deleted');
+  check('sweeping an index leaves that session snapshots alone', value.liveRefsKept === true, 'a live snapshot was lost');
+  check('the stale-index sweep harness logged no snapshot warning', value.warnings.length === 0, JSON.stringify(value.warnings));
+});
+
 await harness('the orphan-index harness', orphanIndexOnce, (value) => {
   check('the preview lists the orphan index', value.previewText.includes('孤儿私有索引'), value.previewText);
   check('the preview deletes no index', value.previewKept === true, String(value.previewKept));
@@ -2393,6 +2613,131 @@ await harness('the collection-refusal harness', gcRefusals, (value) => {
   check('--prune alone is refused', value.pruneAlone?.kind === 'error' && value.pruneAlone.text.includes('--gc'), JSON.stringify(value.pruneAlone));
   check('--gc with a turn is refused', value.mixed?.kind === 'error', JSON.stringify(value.mixed));
   check('a non-numeric --keep is refused', value.badKeep?.kind === 'error', JSON.stringify(value.badKeep));
+});
+
+/**
+ * 反悔点也必须是有限窗口。
+ *
+ * `undo-<令牌>` ref 与 `turn-<n>` ref 是同一类东西：一条 ref 把一整棵
+ * 工作区 tree 钉在对象库里，`git gc` 剪不到。以前只有 `--gc` 会裁它们，
+ * 于是"每个会话最多 5 个反悔点"只是一句文档 —— 每点一次撤回就多一棵树。
+ *
+ * 夹具直接摆 7 个反悔点（比窗口多 2 个），然后跑一次整轮回退：那会落下
+ * 第 8 个令牌并顺手裁到 5 个，最老的三个必须消失。
+ */
+const undoWindowOnce = async () => {
+  const sessionId = 'session-undo-window';
+  const repo = seedRepo({ prefix: 'dsh-revert-undo-window-', seed: { 'f.txt': 'v0\n' } });
+  git(['commit', '-qm', 'init'], repo);
+  const tree = git(['write-tree'], repo).trim();
+  const prefix = `refs/dsh/revert-files/${refPart(sessionId)}`;
+  git(['update-ref', `${prefix}/turn-1`, tree], repo);
+  for (let token = 1000; token <= 1006; token += 1) git(['update-ref', `${prefix}/undo-${token}`, tree], repo);
+
+  const { session, log } = fakeSession({ sessionId, cwd: repo, mode: 'throw', message: 'no conversation here' });
+  const { ctx, handlers, commands, warnings } = makeContext({ sessionId, session });
+  apply(ctx);
+  log[0] = { type: 'turn/start', seq: 0, time: 0, data: { turn: 1 } };
+  handlers.get('session/event')(session, log[0]);
+  await waitForTurnRef(repo, 1, warnings);
+
+  fs.writeFileSync(path.join(repo, 'f.txt'), 'v1\n');
+  const applied = await commands
+    .find((definition) => definition.name === COMMAND)
+    ?.handler({ agent: { id: sessionId }, rawInput: '--turn 1' });
+
+  const undoRefs = spawnSync(gitPath, ['for-each-ref', '--format=%(refname)', prefix], {
+    cwd: repo,
+    encoding: 'utf8',
+    env: GIT_PROBE_ENV,
+  })
+    .stdout.split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+  const tokens = undoRefs
+    .filter((name) => name.includes('/undo-'))
+    .map((name) => Number(name.slice(name.lastIndexOf('undo-') + 5)))
+    .sort((a, b) => a - b);
+  fs.rmSync(repo, { recursive: true, force: true });
+  return { applied, tokens, warnings };
+};
+
+await harness('the undo-window harness', undoWindowOnce, (value) => {
+  check('the revert itself still succeeds', value.applied?.kind === 'success', JSON.stringify(value.applied));
+  check('the undo window keeps at most five points', value.tokens.length === 5, JSON.stringify(value.tokens));
+  check(
+    'the oldest undo points are the ones that went',
+    !value.tokens.includes(1000) && !value.tokens.includes(1001) && !value.tokens.includes(1002),
+    JSON.stringify(value.tokens),
+  );
+  check(
+    'the newest undo points survived, including the fresh one',
+    value.tokens.includes(1006) && value.tokens.some((token) => token > 1006),
+    JSON.stringify(value.tokens),
+  );
+  check('the undo-window harness logged no snapshot warning', value.warnings.length === 0, JSON.stringify(value.warnings));
+});
+
+/**
+ * `--gc` 裁掉的是**每个**会话的过期快照，所以每个被裁到的会话都要把自己
+ * 内存里那份 tree 缓存丢掉 —— 不只是发命令的这一个。
+ *
+ * 不清的后果不是"多占一点内存"：被裁掉的 tree 在 `--prune` 之后就不再
+ * 可达，而那个会话的 `/revert --turn N` 会从缓存里取到它，然后以
+ * `read-tree` 失败告终 —— 报错出现在离原因（另一次 `--gc`）很远的地方。
+ * 这里用会话自己的 `--list` 观察缓存：列表每次都重新解析 ref，所以真正
+ * 的证据是"缓存被清掉之后仍然能正常回退"。
+ */
+const crossSessionCacheOnce = async () => {
+  const caller = 'session-gc-caller';
+  const other = 'session-gc-other';
+  const repo = seedRepo({ prefix: 'dsh-revert-gc-cache-', seed: { 'f.txt': 'v0\n' } });
+  git(['commit', '-qm', 'init'], repo);
+  const first = git(['rev-parse', 'HEAD^{tree}'], repo).trim();
+  fs.writeFileSync(path.join(repo, 'f.txt'), 'v1\n');
+  const second = git(['write-tree'], repo).trim();
+  git(['update-ref', `refs/dsh/revert-files/${refPart(other)}/turn-1`, first], repo);
+  git(['update-ref', `refs/dsh/revert-files/${refPart(other)}/turn-2`, second], repo);
+
+  // 两个会话各自一份状态：一个发命令，一个拥有被裁掉的快照。
+  const callerSession = fakeSession({ sessionId: caller, cwd: repo, mode: 'plain' }).session;
+  const otherSession = fakeSession({ sessionId: other, cwd: repo, mode: 'plain' });
+  otherSession.log.push({ type: 'turn/start', seq: 0, time: 0, data: { turn: 1 } });
+  const sessions = new Map([
+    [caller, callerSession],
+    [other, otherSession.session],
+  ]);
+  const { ctx, commands } = makeContext({
+    sessionId: caller,
+    session: callerSession,
+    services: { sessions: { get: (id) => sessions.get(id) } },
+  });
+  apply(ctx);
+
+  const handler = commands.find((definition) => definition.name === COMMAND)?.handler;
+  // 先让 other 这一侧真的把 turn-2 的树读进缓存：一次 `--list` 会为每一轮
+  // 解析快照，`snapshotFor` 随即把它记进 `state.snapshots`。
+  const listBefore = await handler({ agent: { id: other }, rawInput: '--list' });
+  // 再让 caller 裁到只剩最新一轮，并让字节真正离开对象库 —— 缓存要是没
+  // 跟着清掉，下一条 `--list` 就拿着一棵已经不存在的 tree 当快照。
+  const swept = await handler({ agent: { id: caller }, rawInput: '--gc --keep 1 --prune' });
+  const listAfter = await handler({ agent: { id: other }, rawInput: '--list' });
+  fs.rmSync(repo, { recursive: true, force: true });
+  return { listBefore: String(listBefore?.text ?? ''), swept: String(swept?.text ?? ''), listAfter: String(listAfter?.text ?? '') };
+};
+
+await harness('the cross-session cache harness', crossSessionCacheOnce, (value) => {
+  check('the other session had its snapshot before the collection', value.listBefore.includes('第 2 轮'), value.listBefore);
+  check('the collection succeeded', value.swept.includes('已回收'), value.swept);
+  check('--keep 1 keeps the newest turn only', value.swept.includes('1 条过期快照 ref'), value.swept);
+  // 被裁掉的是第 1 轮（窗口保留最新的那条）。若内存缓存没跟着清，别的
+  // 会话还会把一棵已经不存在的 tree 当成第 1 轮的快照，于是 `--list`
+  // 仍然列它 —— 或者更糟，`read-tree` 在一个陌生对象上失败。
+  check(
+    'the other session no longer offers the pruned turn',
+    !value.listAfter.includes('第 1 轮') && value.listAfter.includes('第 2 轮'),
+    value.listAfter,
+  );
 });
 
 /**

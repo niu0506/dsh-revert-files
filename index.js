@@ -79,6 +79,11 @@ const GIT_PREFIX = ['--no-optional-locks', '-c', 'core.hooksPath=/dev/null', '-c
  *
  * `GIT_EXEC_PATH` 也一并清掉：虽然内建子命令不走它，但任何经 fork/exec
  * 的辅助程序会，没有理由把这份控制权留在外部。
+ *
+ * 注意"清掉"与"中和"是两件事：清掉的是**继承来的**那一份，而仓库自己
+ * 的 `.git/config`、`.git/info/attributes`、`core.attributesFile` 都不
+ * 经过环境变量。filter 的执行面因此还有一半留在仓库本地，由
+ * `filterNeutralizers()` 逐个把驱动入口置空来关掉，见下。
  */
 const GIT_ENV = {
   ...Object.fromEntries(
@@ -123,9 +128,35 @@ const GIT_ENV = {
   ),
   GIT_TERMINAL_PROMPT: '0',
   GIT_NO_LAZY_FETCH: '1',
+  // 属性来自一棵空树 —— 谁也没有属性 —— 于是 `.gitattributes`、
+  // `.git/info/attributes` 与 `core.attributesFile` 里挂的 `filter.*`
+  // 一个都不会被认领，`read-tree -u` / `checkout-index` 也就不再执行
+  // 它们。Git 容忍这个对象不存在（sha1 对象格式下它是那个固定值；
+  // sha256 仓库里同样被容忍），所以不需要先生成它。它同时关掉真实用户
+  // 所依赖的 `filter=lfs`：那种仓库本来就不在本插件的保证范围内
+  // （见 README），而"任意命令执行"不是可接受的代价。
+  GIT_ATTR_SOURCE: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
   // 环境固定为 C，路径与诊断的字节形状才可预测。
   LC_ALL: 'C',
 };
+
+/**
+ * 一次 Git 调用里还要额外带上的配置覆盖：让仓库自己的
+ * `.git/config` 里那些 `filter.*` 驱动不起作用。
+ *
+ * `GIT_ATTR_SOURCE` 挡住的是"属性从哪来"，但 `.git/config` 里的驱动
+ * 定义本身仍然在，而 `filter.<name>.required` 为真时 Git 会因为驱动
+ * 被中和而直接失败（不是静默跳过）。所以真正动手之前要先问一遍这个
+ * 仓库声明了哪些 filter，再把每一个的 `smudge`/`clean`/`process` 置空、
+ * `required` 置假 —— 两条一起做才既不执行、也不把一次回退变成
+ * `smudge filter failed`。
+ *
+ * 清单按仓库缓存：它只在仓库的配置变化时才变，而一次回退要跑十几次
+ * git；不过缓存必须随 `working-directory/change` 一起丢掉，因为那是
+ * 另一个仓库的清单。
+ * @type {Map<string, Promise<string[]>>}
+ */
+const FILTER_CACHE = new Map();
 
 /** 单次 Git 调用保留的最大 stdout/stderr。 */
 const MAX_OUTPUT_BYTES = 8 << 20;
@@ -157,6 +188,14 @@ const INDEX_PREFIX = 'dsh-revert-files.index.';
  * 而别的会话可能正在同一个仓库里跑。所以刚创建的文件一律放过。
  */
 const ORPHAN_INDEX_AGE_MS = 24 * 60 * 60 * 1000;
+/**
+ * 两次顺手清扫之间至少隔多久。
+ *
+ * 清扫本身按 `ORPHAN_INDEX_AGE_MS` 判"算不算垃圾"，两个门槛是同一个：
+ * 只有一天没被动过、又没有 ref 撑腰的索引才会被删。这个间隔只是限流 ——
+ * 每次动过工作区的请求都扫一遍 Git 目录没有必要。
+ */
+const INDEX_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -259,6 +298,7 @@ export function apply(ctx) {
    * @property {number} runningTurn 正在进行的那一轮；0 表示没有。
    * @property {Set<number>} warnedTurns 已经上报过快照失败的轮次。
    * @property {number} lastUndo 最近一次分配的 `undo-<n>` 令牌，单调递增。
+   * @property {number} lastSweep 上一次顺手清扫残留私有索引的时刻（毫秒）；0 表示还没扫过。
    */
 
   /** @type {Map<string, SessionState>} */
@@ -281,6 +321,7 @@ export function apply(ctx) {
         runningTurn: 0,
         warnedTurns: new Set(),
         lastUndo: 0,
+        lastSweep: 0,
       };
       states.set(sessionId, state);
     }
@@ -357,11 +398,92 @@ export function apply(ctx) {
   };
 
   /**
+   * 这个仓库声明了哪些 filter 驱动。
+   *
+   * 清空 `GIT_CONFIG_GLOBAL` 只挡住继承来的配置来源，仓库自己的
+   * `.git/config` 不受它管：一个 `filter.<名>.smudge` 在那里照样会在
+   * `read-tree -u` / `checkout-index` 时被执行。所以先把名字问出来，
+   * 再逐个中和。`GIT_ATTR_SOURCE` 挡住属性来源、这里挡住驱动定义，
+   * 两条一起做才既不执行、也不因为驱动被中和而失败。
+   *
+   * 失败返回空数组：问不到名字时宁可让 `GIT_ATTR_SOURCE` 一个人挡着，
+   * 也不能让一次回退因为"配置读取失败"而整个不可用。
+   * @param {string} sessionId - 所属会话（决定用哪份沙箱策略）。
+   * @param {string} cwd - 要在其中提问的工作目录。
+   * @returns {Promise<string[]>} filter 名，升序、去重。
+   */
+  const filterNamesIn = async (sessionId, cwd) => {
+    // `raw` 跳过中和层：这份清单本身就是为了算出中和层，递归下去只会
+    // 死锁。查询是只读的，不带中和覆盖是安全的。
+    const query = {
+      cwd,
+      raw: true,
+      env: { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
+    };
+    const result = await runGit(sessionId, ['config', '--get-regexp', '^filter\\..*\\.(smudge|clean|process)$'], query);
+    // 一条都没有时 `git config` 以 1 退出，那既不奇怪也不是失败。
+    if (result.code !== 0 && result.stdout.trim() === '') return [];
+    const names = new Set();
+    for (const line of result.stdout.split(/\r?\n/)) {
+      const match = /^filter\.(.+)\.(?:smudge|clean|process)(?:\s|$)/.exec(line.trim());
+      if (match !== null && match[1] !== '') names.add(match[1]);
+    }
+    return [...names].sort();
+  };
+
+  /**
+   * 某个工作目录所在仓库的 filter 清单，按工作目录缓存 —— 一次回退要跑
+   * 十几次 git，而这份清单只在仓库配置变化时才变。
+   *
+   * 缓存键只能用**调用方传进来的 cwd**，不能用解析出的仓库坐标：解析
+   * 仓库本身要走 `runGit`，而 `runGit` 又需要这份清单 —— 那样第一轮
+   * 就会互相等待。用 cwd 就没有这个环，代价只是同一个仓库的两个子目录
+   * 各存一份名字（几十个字节）。
+   * @param {string} sessionId - 所属会话。
+   * @param {string|undefined} cwd - 这次调用的工作目录。
+   * @returns {Promise<string[]>} filter 名。
+   */
+  const cachedFilterNames = (sessionId, cwd) => {
+    if (typeof cwd !== 'string' || cwd === '') return Promise.resolve([]);
+    const cached = FILTER_CACHE.get(cwd);
+    if (cached !== undefined) return cached;
+    const pending = filterNamesIn(sessionId, cwd).catch(() => []);
+    FILTER_CACHE.set(cwd, pending);
+    return pending;
+  };
+
+  /**
+   * 中和仓库本地 filter 的 `-c` 覆盖。每个名字三条：把三个入口置空，
+   * 并把 `required` 置假 —— 只置空入口的话，声明了 `required` 的仓库会
+   * 在恢复时以 `fatal: … smudge filter failed` 失败，而不是安静跳过。
+   * @param {string} sessionId - 所属会话。
+   * @param {string|undefined} cwd - 这次调用的工作目录；没有它就不问。
+   * @returns {Promise<string[]>} 追加到 argv 的全局选项。
+   */
+  const filterNeutralizers = async (sessionId, cwd) => {
+    const names = await cachedFilterNames(sessionId, cwd);
+    if (names.length === 0) return [];
+    const options = [];
+    for (const name of names) {
+      for (const key of ['smudge', 'clean', 'process']) options.push('-c', `filter.${name}.${key}=`);
+      options.push('-c', `filter.${name}.required=false`);
+    }
+    return options;
+  };
+
+  /**
    * 通过 subprocess 接缝运行一条 Git 命令，并像文件工具那样
    * 受会话沙箱策略的限制。
+   *
+   * 每条命令都比其他一切多带两样东西：中和 filter 的 `-c` 覆盖，和
+   * 指向空树的 `GIT_ATTR_SOURCE`。两者合起来才能让仓库本地那份
+   * `filter.*` 既不被执行、也不因为被中和而让 Git 报
+   * `smudge filter failed`。
    * @param {string} sessionId - 所属会话，用于沙箱策略。
    * @param {string[]} args - 共享前缀之后的参数。
-   * @param {{cwd?: string, env?: Record<string, string|undefined>, stdin?: string}} [options] - 工作目录、环境与要写进子进程 stdin 的字节。
+   * @param {{cwd?: string, env?: Record<string, string|undefined>, stdin?: string, raw?: boolean}} [options] -
+   *   工作目录、环境、要写进子进程 stdin 的字节，以及是否跳过 filter 中和
+   *   （只有"去问这份清单"本身才该跳过）。
    * @returns {Promise<{code: number|null, stdout: string, stderr: string, truncated: boolean}>} 退出情况与收集到的输出；
    *   `truncated` 为 true 时 stdout/stderr 只是保留的尾部，不是完整输出。
    */
@@ -372,7 +494,14 @@ export function apply(ctx) {
     const timer = setTimeout(() => controller.abort(), GIT_TIMEOUT_MS);
     try {
       const executable = await gitExecutable(subprocess, controller.signal);
-      const command = [executable, ...GIT_PREFIX, ...args];
+      // 配置覆盖要在 `--no-optional-locks` 那一段**之后**、子命令之前：
+      // `-c` 是 git 全局选项，夹在子命令后面会被当成路径。
+      const command = [
+        executable,
+        ...GIT_PREFIX,
+        ...(options.raw === true ? [] : await filterNeutralizers(sessionId, options.cwd)),
+        ...args,
+      ];
       let argv = command;
       const sandbox = ctx.get('sandbox');
       const policy = policyFor(sessionId);
@@ -543,6 +672,9 @@ export function apply(ctx) {
    */
   const forgetRepoState = (state) => {
     state.repoGeneration += 1;
+    // filter 清单也是按工作目录缓存的：会话离开这个检出以后，那份清单
+    // 讲的是另一个仓库的配置。
+    if (state.repoCwd !== undefined) FILTER_CACHE.delete(state.repoCwd);
     state.repoPromise = undefined;
     state.repoCwd = undefined;
     state.snapshots.clear();
@@ -792,6 +924,29 @@ export function apply(ctx) {
   const componentOf = (namespace) => namespace.slice(namespace.lastIndexOf('/') + 1);
 
   /**
+   * 把一条刚被删掉的快照 ref 从内存缓存里摘掉。
+   *
+   * 缓存是 `会话 id → 轮次 → tree`，而回收手里只有 ref 命名空间；命名空间
+   * 是 `refPart(会话 id)` 的单向摘要，所以只能扫一遍 `states` 找到拥有它
+   * 的那个会话。这个映射不能反过来缓存：`refPart` 是 16 位 sha1 前缀，
+   * 两个 id 理论上可以撞到同一个命名空间 —— 那时两个会话共享快照与私有
+   * 索引，把"命名空间 → 一个会话"记死反而会漏掉另一个。
+   *
+   * 不清理的后果不是"多占一点内存"：缓存里的 tree 一旦被删掉 ref 又跑了
+   * `--prune`，`read-tree` 会以一个陌生对象的身份失败，而错误出现在离
+   * 原因（另一次 `--gc`）很远的地方。
+   * @param {string} namespace - `refs/dsh/revert-files/<组件>`。
+   * @param {number} turn - 被删掉快照的轮次。
+   * @returns {void}
+   */
+  const forgetPinnedSnapshot = (namespace, turn) => {
+    const component = componentOf(namespace);
+    for (const [sessionId, state] of states) {
+      if (refPart(sessionId) === component) state.snapshots.delete(turn);
+    }
+  };
+
+  /**
    * 本机上仍然存在的会话，按 ref 命名空间那一套哈希表示。
    *
    * 只有它才能回答"这条 ref 属于一个还活着的会话，还是属于一个已经被
@@ -864,6 +1019,40 @@ export function apply(ctx) {
   };
 
   /**
+   * 反悔点的滑动窗口：只留最近 `MAX_UNDO_POINTS` 个。
+   *
+   * 与轮次快照不同的地方在于 token 是单调时间戳而不是小整数，所以
+   * "窗口外"必须从一个完整清单里挑，不能靠算一个减法。清单只查本会话
+   * 自己的命名空间，粒度是一行 ref 名，代价按会话的反悔点个数走 ——
+   * 那个数被这条规则本身限定在 `MAX_UNDO_POINTS` 附近。
+   * @param {string} sessionId - 所属会话。
+   * @param {{root: string}} repo - 已解析的仓库。
+   * @returns {Promise<void>} 裁剪完成。
+   */
+  const pruneAgedUndos = async (sessionId, repo) => {
+    const prefix = `${namespaceOf(sessionId)}/`;
+    // `for-each-ref` 的 pattern 按**完整的 ref 路径分量**匹配：`…/undo-`
+    // 匹配不到 `…/undo-5`（下一个字符是 `5` 而不是 `/`）。所以这里查整个
+    // 命名空间，再按叶子形状自己筛。
+    const refs = [];
+    for (const { name, sha } of await refsUnder(sessionId, repo, namespaceOf(sessionId))) {
+      const match = /^undo-([1-9][0-9]*)$/.exec(name.slice(prefix.length));
+      if (match !== null) refs.push({ name, sha, token: Number(match[1]) });
+    }
+    if (refs.length <= MAX_UNDO_POINTS) return;
+    refs.sort((left, right) => left.token - right.token);
+    const cutoff = refs[refs.length - MAX_UNDO_POINTS].token;
+    // 一条 `update-ref --stdin` 事务：批里只要有一条对不上旧值就整批
+    // 不动，所以并发裁剪不会删掉别人正要用的那一个。
+    const script = refs
+      .filter(({ token }) => token < cutoff)
+      .map(({ name, sha }) => `delete ${name} ${sha}`)
+      .join('\n');
+    if (script === '') return;
+    await runGit(sessionId, ['update-ref', '--stdin'], { cwd: repo.root, stdin: `${script}\n` });
+  };
+
+  /**
    * Git 目录里已经没有任何快照指向的私有索引。
    *
    * 一个会话的 ref 全都没了以后，它的私有索引只是垃圾 —— 下一次快照会
@@ -890,7 +1079,21 @@ export function apply(ctx) {
     for (const entry of entries) {
       if (!entry.isFile() || !entry.name.startsWith(INDEX_PREFIX)) continue;
       const component = entry.name.slice(INDEX_PREFIX.length).replace(/\.(one|lock)$/, '');
-      if (live.has(component)) continue;
+      if (live.has(component)) {
+        // 有 ref 的会话索引不是孤儿，但它的临时索引 `<私有索引>.one` 与
+        // 残留锁 `<私有索引>.lock` 一定是：两者都只在一次调用期间存在，
+        // 调用结束还没删就是垃圾。留着它们，"私有索引"从每会话一份变成
+        // 每会话三份。
+        if (component !== entry.name.slice(INDEX_PREFIX.length)) {
+          const leftover = path.join(repo.gitDir, entry.name);
+          try {
+            if (now - (await stat(leftover)).mtimeMs >= ORPHAN_INDEX_AGE_MS) orphans.push(leftover);
+          } catch {
+            // 刚好被别人删掉了。
+          }
+        }
+        continue;
+      }
       const absolute = path.join(repo.gitDir, entry.name);
       try {
         if (now - (await stat(absolute)).mtimeMs < ORPHAN_INDEX_AGE_MS) continue;
@@ -900,6 +1103,45 @@ export function apply(ctx) {
       orphans.push(absolute);
     }
     return orphans;
+  };
+
+  /**
+   * 顺手清扫：把本前缀下无人认领、且一天没动过的私有索引删掉。
+   *
+   * 正常路径本来就会删掉自己那份临时索引（`restorePaths` 的 `finally`），
+   * 但进程被杀、调用被超时中止、或者会话再也不会被重新打开时，那些文件
+   * 会留在 Git 目录里。`--gc` 能清，可没人会为了"目录里多了几十个
+   * 空索引"去手跑一次回收 —— 于是它们就一直在那儿，用户看到的是
+   * "`.git` 里堆了一堆 `dsh-revert-files.index.*`"。
+   *
+   * 所以每 `INDEX_SWEEP_INTERVAL_MS` 一次，在某次快照或恢复结束时顺手
+   * 扫一遍：判据与 `--gc` 完全一致（没有 ref 且一天没动过），不做任何
+   * 增量猜测。失败一律吞掉 —— 清垃圾失败不该让一次成功的回退变成失败。
+   * @param {string} sessionId - 所属会话。
+   * @param {object} repo - 已解析的仓库。
+   * @returns {Promise<number>} 删掉的文件数。
+   */
+  const sweepStaleIndexes = async (sessionId, repo) => {
+    const state = stateFor(sessionId);
+    const now = Date.now();
+    if (now - state.lastSweep < INDEX_SWEEP_INTERVAL_MS) return 0;
+    state.lastSweep = now;
+    let namespaces;
+    try {
+      namespaces = await snapshotNamespaces(sessionId);
+    } catch {
+      return 0;
+    }
+    let removed = 0;
+    for (const absolute of await orphanIndexFiles(repo, namespaces, sessionId)) {
+      try {
+        await rm(absolute, { force: true });
+        removed += 1;
+      } catch {
+        // 删不掉就下次再说。
+      }
+    }
+    return removed;
   };
 
   /**
@@ -1009,14 +1251,18 @@ export function apply(ctx) {
       } catch (error) {
         return { kind: 'error', text: `回收失败，没有删除任何 ref：${errorCode(error)}。` };
       }
-      const mine = namespaceOf(sessionId);
       for (const item of aged) {
         if (item.kind === 'turn') {
           deletedTurns += 1;
           // 内存缓存必须跟着走：留着它，`--turn` 之外的地方还会把一条
           // 已经被删掉的树当成快照，而只要有人跑一次 `git gc`，那棵树
           // 就不在了 —— 报错会出现在离原因很远的地方。
-          if (item.namespace === mine) stateFor(sessionId).snapshots.delete(item.turn);
+          //
+          // 被删掉的 ref 不只属于调用方：`--gc` 会裁掉**每一个**会话的
+          // 过期快照，所以每个被裁到的会话都要清，而不只是发命令的这一个。
+          // 只清自己那份的话，别的活会话在一个 `--prune` 之后仍然把
+          // 一棵已不可达的 tree 当成可用快照。
+          forgetPinnedSnapshot(item.namespace, item.turn);
         } else {
           deletedUndos += 1;
         }
@@ -1229,8 +1475,15 @@ export function apply(ctx) {
   };
 
   /**
-   * 把当前工作区固定成一个反悔点。此时私有索引已经刷新到工作区，
-   * 所以 `write-tree` 得到的就是"这次回退即将覆盖掉的状态"。
+   * 把当前工作区固定成一个反悔点，并顺手把超出窗口的旧反悔点丢掉。
+   *
+   * 反悔点与轮次快照是同一类东西：一条 `undo-<令牌>` ref 会把一整棵
+   * 工作区 tree 钉在对象库里，`git gc` 剪不到它。只落不删的话，
+   * "每会话最多 5 个反悔点"就只是一句文档 —— 每点一次撤回就多一棵树，
+   * 长到一个长期会话把对象库撑成它本来不该有的样子。所以裁剪发生在
+   * **落点**上，和滑动窗口同一个思路：O(1)，不把 `for-each-ref` 挂到
+   * 热路径之外的地方（这里本来就要写一条 ref，多读一份自己的 ref 清单
+   * 相对于整棵树的写入可以忽略）。
    * @param {string} sessionId - 所属会话。
    * @param {object} repo - 已解析的仓库。
    * @returns {Promise<number|undefined>} 反悔令牌；空树时为 undefined。
@@ -1244,6 +1497,8 @@ export function apply(ctx) {
     const token = Math.max(Date.now(), state.lastUndo + 1);
     state.lastUndo = token;
     await gitOk(sessionId, ['update-ref', undoRefFor(sessionId, token), sha], { cwd: repo.root });
+    // 裁剪失败不影响这次反悔点：它已经落盘，丢掉的只是空间。
+    await pruneAgedUndos(sessionId, repo).catch(() => undefined);
     return token;
   };
 
@@ -1282,38 +1537,71 @@ export function apply(ctx) {
 
   /**
    * 只从某一棵快照树恢复指定的工作区路径。
+   *
+   * 它与 `restoreTree` 是同一件事的两种粒度，所以代价也必须一样地
+   * 披露出来：恢复一个被跟踪的**文件**到它原来的位置时，若那里现在是
+   * 一个同名**目录**，`checkout-index` 会先把目录清掉 —— 目录里被 Git
+   * 忽略的内容一并消失。这条整轮回退会在预览里点名，单文件回退不点名
+   * 就等于"点一下就静默丢字节"，而它恰恰是用户最容易随手点的那个按钮。
+   * 同理，它也在动手之前落一个反悔点：粒度越细，越需要一个回头的路。
    * @param {string} sessionId - 所属会话。
    * @param {string} tree - 持有改动前字节的快照树。
    * @param {Array<{relPath: string, displayPath: string, present?: boolean, remove: () => Promise<void>}>} items -
    *   解析出的目标。`present` 是调用方已经问过的"该路径在快照树里吗"的答案；
    *   给出时不再重复探测。
-   * @returns {Promise<{reverted: object[], skipped: object[]}>} 每个路径的结果。
+   * @returns {Promise<{reverted: object[], skipped: object[], repo: object, undo: number|undefined, casualties: {paths: string[], complete: boolean}}>} 每个路径的结果，以及这次操作留下的反悔点与被连带删除的忽略文件。
    */
   const restorePaths = async (sessionId, tree, items) => {
     const repo = await repoFor(sessionId);
     const scratch = { GIT_INDEX_FILE: `${repo.index}.one` };
-    await gitOk(sessionId, ['read-tree', tree], { cwd: repo.root, env: scratch });
+    // 先把"某个路径在快照里吗"全部问完：连带删除清单只关心那些会从
+    // 快照写回成文件的路径，而删掉的路径（快照里没有）不会碰目录。
+    const targets = [];
+    for (const item of items) {
+      const present =
+        typeof item.present === 'boolean'
+          ? item.present
+          : (await runGit(sessionId, ['cat-file', '-e', `${tree}:${item.relPath}`], { cwd: repo.root })).code === 0;
+      targets.push({ ...item, present });
+    }
+    // 必须在 `checkout-index` 之前问：之后目录就没了，清单必然为空。
+    const casualties = await casualtiesFor(
+      sessionId,
+      repo,
+      targets.filter((item) => item.present).map((item) => ({ status: 'M', path: item.relPath })),
+    );
+    // 反悔点说的是"这次操作之前"。私有索引可能还停在上一轮快照那一刻，
+    // 所以先与工作区同步一次 —— 用一份过期的索引 `write-tree`，固定下来
+    // 的"现在"根本不是现在。
+    await refreshIndex(sessionId, repo);
+    // 反悔点是尽力而为的：它失败绝不能挡下回退本身。
+    const undo = await pinUndo(sessionId, repo).catch(() => undefined);
     const reverted = [];
     const skipped = [];
-    for (const item of items) {
-      try {
-        const present =
-          typeof item.present === 'boolean'
-            ? item.present
-            : (await runGit(sessionId, ['cat-file', '-e', `${tree}:${item.relPath}`], { cwd: repo.root })).code === 0;
-        if (present) {
-          // 二进制安全：blob 直接写入文件，绝不经过文本。
-          await gitOk(sessionId, ['checkout-index', '-f', '--', item.relPath], { cwd: repo.root, env: scratch });
-          reverted.push({ path: item.displayPath, action: 'restored' });
-        } else {
-          await item.remove();
-          reverted.push({ path: item.displayPath, action: 'deleted' });
+    try {
+      await gitOk(sessionId, ['read-tree', tree], { cwd: repo.root, env: scratch });
+      for (const item of targets) {
+        try {
+          if (item.present) {
+            // 二进制安全：blob 直接写入文件，绝不经过文本。
+            await gitOk(sessionId, ['checkout-index', '-f', '--', item.relPath], { cwd: repo.root, env: scratch });
+            reverted.push({ path: item.displayPath, action: 'restored' });
+          } else {
+            await item.remove();
+            reverted.push({ path: item.displayPath, action: 'deleted' });
+          }
+        } catch (error) {
+          skipped.push({ path: item.displayPath, reason: errorCode(error) });
         }
-      } catch (error) {
-        skipped.push({ path: item.displayPath, reason: errorCode(error) });
+      }
+    } finally {
+      // 临时索引只服务这一次恢复。留着它就是 Git 目录里一份没人会再用、
+      // 也没人会清的文件 —— 每个会话一份，逐次累积。
+      for (const leftover of [scratch.GIT_INDEX_FILE, `${scratch.GIT_INDEX_FILE}.lock`]) {
+        await rm(leftover, { force: true }).catch(() => undefined);
       }
     }
-    return { reverted, skipped };
+    return { reverted, skipped, repo, undo, casualties };
   };
 
   // ---------------------------------------------------------------------------
@@ -1952,6 +2240,7 @@ export function apply(ctx) {
     if (Number.isSafeInteger(request.seq) && Number.isSafeInteger(request.index)) {
       const located = await locateFile(sessionId, request.seq, request.index);
       if (located.error !== undefined) return { kind: 'error', text: located.error };
+      const repo = await repoFor(sessionId);
       const header = `撤回这个文件会把它退回${describeTurn(located.turn)}开始前的内容：`;
       if (typeof located.sourceRelPath === 'string' && located.sourceRelPath !== '') {
         // 一次重命名：把来源写回原文，并删掉当前路径。
@@ -1962,15 +2251,30 @@ export function apply(ctx) {
             `  ${located.sourceRelPath}（${actionLabel('D', 'plan')}）`,
             `  ${located.displayPath}（${actionLabel('A', 'plan')}）`,
             '  这是一次重命名：回退会恢复原文件并删除当前路径。',
+            ...describeCasualties(
+              await casualtiesFor(sessionId, repo, [{ status: 'M', path: located.sourceRelPath }]),
+              'plan',
+            ),
+            ...describeSparseScope(repo, 'plan'),
           ].join('\n'),
         };
       }
       // 快照中没有的路径会被删除，而不是写回 —— `locateFile` 已经
       // 问过这件事了，不必再跑一遍 git。
       const action = actionLabel(located.presentInTree ? 'M' : 'A', 'plan');
+      // 写回一个文件到它原来的位置时，挡在那里的同名目录会被清掉。
+      // 清单只在真的会写回时才需要问 —— 删除一个路径不碰任何目录。
+      const casualties = located.presentInTree
+        ? await casualtiesFor(sessionId, repo, [{ status: 'M', path: located.relPath }])
+        : { paths: [], complete: true };
       return {
         kind: 'success',
-        text: [header, `  ${located.displayPath}（${action}）`].join('\n'),
+        text: [
+          header,
+          `  ${located.displayPath}（${action}）`,
+          ...describeCasualties(casualties, 'plan'),
+          ...describeSparseScope(repo, 'plan'),
+        ].join('\n'),
       };
     }
 
@@ -2070,12 +2374,30 @@ export function apply(ctx) {
       ? `  文件反悔：/revert --undo ${undo} 可以把文件恢复到这次回退之前，但对话回退无法撤销。`
       : `  反悔：/revert --undo ${undo} 可以恢复到这次回退之前的状态。`;
 
+  /**
+   * 反悔点救不回来的东西。
+   *
+   * 反悔点是一棵 Git tree，被忽略的路径从来就不在里面 —— 所以"这次回退
+   * 连同删掉的忽略文件"不在反悔范围内。报告里那句反悔提示如果不说清
+   * 这一点，就等于暗示 `--undo` 能把它们拿回来。只在真有代价时才加。
+   * @param {{paths: string[], complete: boolean}} casualties - 这次回退的连带清单。
+   * @returns {string|undefined} 这一行；没有代价时为 undefined。
+   */
+  const undoExclusion = (casualties) =>
+    casualties?.complete === false || (casualties?.paths?.length ?? 0) > 0
+      ? '  反悔点只覆盖 Git 跟踪的字节：上面那些被忽略的文件不在其中，`--undo` 也拿不回来。'
+      : undefined;
+
   const reportRestore = (turn, result, conversation) => {
     const lines = [`已把工作区恢复到${describeTurn(turn)}开始前的状态（仓库 ${result.repo.root}）。`];
     lines.push(...restoreReportBody(result));
     const conversationLine = reportConversation(conversation);
     if (conversationLine !== undefined) lines.push(`  ${conversationLine}`);
-    if (result.undo !== undefined) lines.push(undoHint(result.undo, conversation?.kind === 'reverted'));
+    if (result.undo !== undefined) {
+      lines.push(undoHint(result.undo, conversation?.kind === 'reverted'));
+      const exclusion = undoExclusion(result.casualties);
+      if (exclusion !== undefined) lines.push(exclusion);
+    }
     return lines.join('\n');
   };
 
@@ -2094,6 +2416,14 @@ export function apply(ctx) {
     if (result.skipped.length > 0) {
       parts.push(`跳过 ${result.skipped.length} 个文件：`);
       for (const item of result.skipped) parts.push(`  ${item.path}（${item.reason}）`);
+    }
+    // 单文件回退与整轮回退付出的是同一种代价，报告也必须说同一件事。
+    parts.push(...describeCasualties(result.casualties, 'done'));
+    parts.push(...describeSparseScope(result.repo, 'done'));
+    if (Number.isSafeInteger(result.undo)) {
+      parts.push(undoHint(result.undo, false));
+      const exclusion = undoExclusion(result.casualties);
+      if (exclusion !== undefined) parts.push(exclusion);
     }
     return parts.join('\n');
   };
@@ -2193,6 +2523,17 @@ export function apply(ctx) {
           return await runForCoordinates(sessionId, request.seq, request.index);
         }
         return await runForTurn(sessionId, request.turn);
+      }).then(async (outcome) => {
+        // 每一次真正动过工作区的请求结束之后，顺手清扫一次残留私有索引
+        // （内部有 `INDEX_SWEEP_INTERVAL_MS` 节流，所以这里可以每次都叫）。
+        // 单文件回退是"临时索引"的唯一来源，而它恰恰是最容易被进程终止
+        // 打断的那条路径。
+        if (request.plan !== true && request.list !== true && request.gc !== true) {
+          await repoFor(sessionId)
+            .then((repo) => sweepStaleIndexes(sessionId, repo))
+            .catch(() => undefined);
+        }
+        return outcome;
       });
     } catch (error) {
       const reason = errorCode(error);
