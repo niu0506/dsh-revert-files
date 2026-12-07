@@ -1193,7 +1193,7 @@ const constantIn = (file, name) => {
   if (match[2] !== undefined) return match[2];
   return Number(match[3].replace(/_/g, ''));
 };
-const hostLimit = constantIn('index.js', 'MAX_HIDDEN_TURNS');
+const hostLimit = constantIn('src/shared/contract.js', 'MAX_HIDDEN_TURNS');
 const clientLimit = constantIn('client.js', 'MAX_HIDDEN_TURNS');
 check(
   'both halves share one hidden-turn limit',
@@ -1204,9 +1204,9 @@ check(
 // 检查点协议是第二份跨端契约：宿主写下空 `user/message` 并把 source
 // 标成 `revert-files`，浏览器按同一对值把它认回来。两边各写一遍，改了
 // 一边不会报错 —— 只是那条轮次不再隐藏。
-const hostKind = constantIn('index.js', 'CONVERSATION_SOURCE_KIND');
+const hostKind = constantIn('src/shared/contract.js', 'CONVERSATION_SOURCE_KIND');
 const clientKind = constantIn('client.js', 'ROLLBACK_SOURCE_KIND');
-const hostEvent = constantIn('index.js', 'CONVERSATION_EVENT_TYPE');
+const hostEvent = constantIn('src/shared/contract.js', 'CONVERSATION_EVENT_TYPE');
 const clientEvent = constantIn('client.js', 'ROLLBACK_EVENT_TYPE');
 check(
   'the two halves agree on the checkpoint protocol',

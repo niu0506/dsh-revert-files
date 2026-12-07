@@ -1,0 +1,446 @@
+/**
+ * 会话删除：检查可删性、卸载驻留会话、清理会话目录 / 投影缓存 / 注册表记录 / 快照 ref。
+ *
+ * 只依赖注入的 ctx / discoverRepoAt / refsUnder / runGit / sweepOrphanIndexes / namespaceOf，不 import index.js。
+ */
+import { rm } from 'node:fs/promises';
+import path from 'node:path';
+
+import { formatBytes } from './format.js';
+import { tokenize } from './parse.js';
+import { INDEX_PREFIX } from './repo.js';
+import { encodeSegment, errorCode, isRecord, refPart } from './util.js';
+
+export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOrphanIndexes, namespaceOf }) {
+  // ---------------------------------------------------------------------------
+  // 会话删除
+  // ---------------------------------------------------------------------------
+
+  /**
+   * 一次删除会驱动的服务，在使用时解析而不是注入：没有这些服务的宿主
+   * 仍然必须能加载本插件的 Git 半边，命令会
+   * 以缺失的服务作答，而不是加载失败。
+   * @returns {{persistence: any, registry: any, live: any}} 宿主服务，每个都可能为 undefined。
+   */
+  const deletionServices = () => ({
+    persistence: ctx.get('sessionPersistence'),
+    registry: ctx.get('workspaceRegistry'),
+    live: ctx.get('sessions'),
+  });
+
+  /** Cordis 暴露 effect 诊断树的符号：`Symbol.for('cordis.effect')`。 */
+  const EFFECT_META = Symbol.for('cordis.effect');
+
+  /**
+   * 一次卸载能拿到的生命周期边界。DSH 把每个 Agent 的会话写句柄
+   * 交给 `agentLoop.lifecycle(<id>)` 这一个 effect 持有：它的清理
+   * 依次停驱动、排空并关闭写句柄、把会话与 Agent 摘出各自的注册表。
+   * 因此"把会话从本次运行中卸载"= 调用那个 effect 的清理器，而
+   * 清理器只在 Cordis 的运行时注册表里可见。
+   * @param {string} sessionId - 要卸载的会话。
+   * @returns {Array<() => any>} 找到的清理器（正常至多一个）。
+   */
+  const lifecycleDisposers = (sessionId) => {
+    const label = `agentLoop.lifecycle(${sessionId})`;
+    const found = [];
+    const seen = new Set();
+    const collect = (fiber) => {
+      // `ctx.fiber` 与插件 fiber 可能不是同一个对象，两者都要看。
+      const owner = fiber?.ctx?.fiber ?? fiber;
+      if (owner === undefined || owner === null || seen.has(owner)) return;
+      seen.add(owner);
+      const disposables = owner._disposables;
+      if (disposables === undefined || typeof disposables[Symbol.iterator] !== 'function') return;
+      for (const disposer of disposables) {
+        if (typeof disposer !== 'function') continue;
+        if (disposer[EFFECT_META]?.label !== label) continue;
+        found.push(disposer);
+      }
+    };
+    const registry = ctx.registry;
+    if (registry === undefined || typeof registry.values !== 'function') return found;
+    for (const runtime of registry.values()) {
+      const fibers = runtime?.fibers;
+      if (fibers === undefined || typeof fibers[Symbol.iterator] !== 'function') continue;
+      for (const fiber of fibers) collect(fiber);
+    }
+    return found;
+  };
+
+  /** 卸载等待驱动停下与关闭写句柄的上限；超过就报告失败，而不是把命令挂住。 */
+  const EVICT_TIMEOUT_MS = 10_000;
+
+  /**
+   * 在 `EVICT_TIMEOUT_MS` 内等待 `promise`，超时以错误结束。
+   * @param {Promise<any>} promise - 被等待的操作。
+   * @param {string} what - 超时文案里的动作名。
+   * @returns {Promise<any>} 操作结果。
+   * @throws 超时后。
+   */
+  const withinDeadline = (promise, what) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${what}超时`)), EVICT_TIMEOUT_MS);
+      // 超时计时器不应让进程为了它多活一会儿。
+      timer.unref?.();
+      // 无论哪边先到，都要清掉计时器并吞掉败方的结果，
+      // 否则一个超时后的拒绝会变成未处理的 rejection。
+      promise.then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
+
+  /**
+   * 把仍驻留在本次 DSH 运行中的会话卸下来：先请各提供方停掉它的
+   * 工作（进行中的回合、计划任务等），再关闭持有写句柄的生命周期
+   * effect —— 那个清理器自己会取消驱动、等它 idle、排空并关闭写句柄，
+   * 最后把会话与 Agent 摘出各自的注册表。句柄一关，内核锁随之释放，
+   * 会话目录才可以被真正删除，而不是在下一次 flush 时被重建。
+   * @param {string} sessionId - 要卸载的会话。
+   * @returns {Promise<{failures: string[]}>} 卸载过程中出了什么问题。
+   */
+  const evictSession = async (sessionId) => {
+    // 只有失败会被读出来 —— 卸载成功与否由卸载之后的重新检查决定。
+    const report = { failures: [] };
+    // 归档准入的 stop 家族是唯一公开的"停"通道：它会取消进行中的
+    // 回合，并让计划任务等提供方结束针对该会话的工作。先停工作再
+    // 拆生命周期，teardown 才能真的走到 idle。
+    if (typeof ctx.parallel === 'function') {
+      try {
+        await withinDeadline(ctx.parallel('workspace/session-stop', { sessionId }), '停掉会话的工作');
+      } catch (error) {
+        report.failures.push(`停掉工作失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    for (const dispose of lifecycleDisposers(sessionId)) {
+      try {
+        await withinDeadline(Promise.resolve(dispose()), '卸载生命周期');
+      } catch (error) {
+        report.failures.push(`卸载生命周期失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return report;
+  };
+
+  /**
+   * 一个已存储会话所拥有的目录。Persistence 快照把
+   * 日志文件命名为 `<root>/<cwd key>/<session segment>/session…`，其中
+   * 当 id 本身已是安全路径段时该段就是它本身，
+   * 否则就是存储自己的 `encodeSegment` 拼写。它的父目录持有整
+   * 套产物：那份日志以及紧挨它的写租约。
+   * @param {unknown} snapshot - Persistence 快照。
+   * @param {string} sessionId - 该快照所属的会话。
+   * @returns {{directory: string|undefined}|{unverifiable: true}} 绝对
+   *   目录（会话从未实体化时为 `undefined`），或者是
+   *   存储布局不再以本插件
+   *   可以验证的方式命名该会话这一事实。
+   */
+  const sessionDirectoryOf = (snapshot, sessionId) => {
+    const location = isRecord(snapshot) ? snapshot.location : undefined;
+    const logPath = isRecord(location) ? location.path : undefined;
+    // 后端从未实体化的会话根本不携带 location。
+    if (typeof logPath !== 'string' || logPath === '') return { directory: undefined };
+    const directory = path.dirname(logPath);
+    const segment = path.basename(directory);
+    // 其他任何情况都意味着布局变了，递归删除不能靠猜：
+    // 调用方会拒绝，而不是把会话删掉一半。
+    if (segment === sessionId || segment === encodeSegment(sessionId)) return { directory };
+    return { unverifiable: true };
+  };
+
+  /**
+   * 已挂载的 JSON 存储后端写入时所用的所有根，已去重。
+   * 删除需要其中之一来定位会话的投影检查点：每条记录一份
+   * 文档，保存投影值 —— 其中包括标题和
+   * 首个提示词。
+   *
+   * `root` 不是 `StorageBackend` 接口上的字段，而是随附 json 后端的
+   * 私有构造参数（运行时读得到，但它不在服务契约里）。所以这里分清
+   * 两种情况：后端列表为空 —— 没有东西要清理；后端列表不为空却一个根
+   * 都读不出来 —— 布局变了，删除必须拒绝而不是"以为没有缓存"。
+   * @returns {{roots: string[], readable: boolean}} 解析出的根与它们是否可读。
+   */
+  const storageRootsOf = () => {
+    const backend = ctx.get('storage')?.backend;
+    if (typeof backend?.names !== 'function') return { roots: [], readable: true };
+    const roots = [];
+    let named = 0;
+    for (const name of backend.names()) {
+      named += 1;
+      try {
+        const root = backend.get(name)?.root;
+        if (typeof root === 'string' && root !== '') {
+          const resolved = path.resolve(root);
+          if (!roots.includes(resolved)) roots.push(resolved);
+        }
+      } catch {
+        // 在列出与读取之间注销掉的后端。
+      }
+    }
+    return { roots, readable: named === 0 || roots.length > 0 };
+  };
+
+  /**
+   * 投影缓存可能存放某个会话检查点的所有路径。
+   * 随附的 json 后端把 `per-record` 域存储在
+   * `<root>/session_projcache/sessions/<id>.json`，但哪个已注册的根
+   * 服务该域由路由决定，不是本插件的事 —— 所以每个
+   * 候选都被列出，缺失的那个就只是没有东西可删。
+   *
+   * 会话 id 是外部输入：含有 `../` 时拼出来的路径会逃出那个目录，
+   * 而这里要删的是文件，所以逃出去的候选一律丢弃。
+   * @param {string} sessionId - 其检查点被列出的会话。
+   * @returns {string[]} 绝对的候选路径。
+   */
+  const projectionCheckpointsOf = (sessionId) => {
+    const paths = [];
+    for (const root of storageRootsOf().roots) {
+      const base = path.resolve(root, 'session_projcache', 'sessions');
+      const candidate = path.resolve(base, `${sessionId}.json`);
+      if (candidate !== base && !candidate.startsWith(base + path.sep)) continue;
+      paths.push(candidate);
+    }
+    return paths;
+  };
+
+  /**
+   * 一次删除会移除什么，以及它究竟能否运行。这里不
+   * 触碰任何东西：浏览器半边把它作为确认卡片的主体显示，所以
+   * 拒绝必须以报告形式出现，而不是抛出的错误。
+   * @param {string} sessionId - 要检查的会话。
+   * @returns {Promise<object>} 检查结果。
+   * @throws 当宿主完全无法访问该会话时。
+   */
+  const inspectDeletion = async (sessionId) => {
+    const { persistence, live } = deletionServices();
+    if (persistence === undefined) throw new Error('宿主没有装配会话持久层。');
+    const snapshot = await persistence.stat(sessionId);
+    if (snapshot === undefined) throw new Error('本机没有这个会话的落盘记录，它可能已经被删除。');
+    const header = isRecord(snapshot.header) ? snapshot.header : {};
+    const located = sessionDirectoryOf(snapshot, sessionId);
+    if (located.unverifiable === true) throw new Error('会话目录的命名与存储布局不符，拒绝删除。');
+    const directory = located.directory;
+    const root = typeof persistence.root === 'string' ? path.resolve(persistence.root) : undefined;
+    if (directory !== undefined) {
+      // `root` 不是 `SessionPersistence` 接口上的字段，而是随附 jsonl
+      // 后端的私有构造参数。读不到它就意味着无法验证待删目录在不在
+      // 会话根内 —— 删除是不可逆的，宁可拒绝，也不把一个没验证过的
+      // 路径交给递归删除。
+      if (root === undefined) {
+        throw new Error('无法验证会话目录是否在会话根内（宿主版本的存储布局变了），拒绝删除。');
+      }
+      const resolved = path.resolve(directory);
+      // 这条命令删除的唯一目录来自存储本身，
+      // 但一个改变了布局的存储必须大声失败，而不是把
+      // 自己根之外的路径交给递归删除。
+      if (!resolved.startsWith(root + path.sep)) throw new Error('会话目录不在会话根内，拒绝删除。');
+    }
+    // 同样的道理：投影缓存的根读不出来，就无法确认它的检查点会被
+    // 一起清掉 —— 那份文档里留着标题和首个提示词。
+    if (!storageRootsOf().readable) {
+      throw new Error('无法定位会话的投影缓存（宿主版本的存储布局变了），拒绝删除。');
+    }
+    return {
+      sessionId,
+      directory,
+      sizeBytes: Number.isSafeInteger(snapshot.sizeBytes) ? snapshot.sizeBytes : undefined,
+      // 本进程实体化过的会话仍在日志上持有写入者，所以
+      // 存储会在下次 flush 时重新创建产物 —— 除非先把那个
+      // 生命周期卸下来。
+      resident: live?.get?.(sessionId) !== undefined,
+      /** 能找到可卸载的生命周期边界，删除才可能强制进行。 */
+      evictable: lifecycleDisposers(sessionId).length > 0,
+      cachePaths: projectionCheckpointsOf(sessionId),
+      cwd: typeof header.cwd === 'string' && header.cwd !== '' ? header.cwd : undefined,
+    };
+  };
+
+  /**
+   * 一次检查对应的确认卡片主体。
+   * @param {object} inspection - `inspectDeletion` 的结果。
+   * @param {{force: boolean}} request - 用户是否要求强制删除。
+   * @returns {string} 报告文本。
+   */
+  const describeDeletion = (inspection, request = { force: false }) => {
+    const lines = [`会话：${inspection.sessionId}`];
+    if (inspection.directory !== undefined) lines.push(`目录：${inspection.directory}`);
+    const size = formatBytes(inspection.sizeBytes);
+    if (size !== undefined) lines.push(`会话日志：${size}`);
+    lines.push('同时清除该会话的投影缓存、它在工作目录所在仓库里的回退快照 ref（refs/dsh/revert-files/…），以及工作区注册表中的归档、置顶与成员记录。');
+    if (inspection.resident) {
+      if (inspection.evictable) {
+        lines.push(
+          request.force
+            ? '该会话仍在本次 DSH 运行中驻留，将先把它从本次运行中卸载（停掉进行中的回合、关闭日志写句柄），再删除它的数据。'
+            : '该会话仍在本次 DSH 运行中驻留，现在无法删除；加上 --force 可以卸载它后再删，或者重启 DSH 后再试。',
+        );
+        if (!request.force) return lines.join('\n');
+      } else {
+        lines.push('该会话仍在本次 DSH 运行中驻留，且找不到它的生命周期边界（宿主版本不同？），只能重启 DSH 后再删。');
+        return lines.join('\n');
+      }
+    }
+    if (inspection.directory === undefined && inspection.cachePaths.length === 0) {
+      lines.push('这个会话没有落盘数据可删。');
+      return lines.join('\n');
+    }
+    lines.push('删除是永久的，无法恢复。');
+    return lines.join('\n');
+  };
+
+  /**
+   * 丢弃每一条仍然指向已移除会话的注册表记录。移除
+   * 归档或置顶是幂等的，并且接受一个它从未持有过的 id，这
+   * 正是本例：该会话已经从磁盘上消失。
+   * @param {object} inspection - `inspectDeletion` 的结果。
+   * @returns {Promise<void>} 注册表写入之后兑现。
+   */
+  const forgetSession = async (inspection) => {
+    const { registry } = deletionServices();
+    if (registry === undefined) return;
+    await registry.unarchiveSession(inspection.sessionId);
+    await registry.unpinSession(inspection.sessionId);
+    if (inspection.cwd === undefined) return;
+    try {
+      const workspace = await registry.resolveByPath(inspection.cwd);
+      await workspace?.detachSession?.(inspection.sessionId);
+    } catch {
+      // 目录不再能解析的工作区没有成员行
+      // 可供修剪，而它的成员列表本来就会丢弃未知候选。
+    }
+  };
+
+  /**
+   * 丢掉这个会话留在仓库里的快照 ref 与私有索引。
+   *
+   * 会话日志一删，它的快照就再也没人能用了：`/revert --turn N` 要读那份
+   * 日志才能把对话一起回滚，而日志已经不在。继续留着只是把 tree/blob 钉
+   * 在对象库里，`git gc` 因此释放不了它们 —— 那正是"删了会话但仓库还
+   * 在长"的来源。所以删除会话时顺手把快照也删掉，比等
+   * `/revert --gc` 扫到它更及时（那条路要等一天才会认定它没人要）。
+   *
+   * 全程 best-effort：会话本身已经删掉了，快照清不掉不该把一次成功的
+   * 删除变成失败，所以结果用返回值说明，而不是抛异常。
+   * @param {object} inspection - 检查结果（用它的 `sessionId` 与 `cwd`）。
+   * @param {string} policySession - 用哪个会话的沙箱策略去跑 Git。
+   * @returns {Promise<{removed: number, repo?: string, failed?: string}>} 删了多少条 ref、在哪个仓库、以及失败原因。
+   */
+  const forgetSnapshots = async (inspection, policySession) => {
+    if (inspection.cwd === undefined) return { removed: 0 };
+    let repo;
+    try {
+      repo = await discoverRepoAt(policySession, inspection.cwd);
+    } catch {
+      // 目录已经不存在、或者它从来不是一个 Git 仓库：没有快照可删。
+      return { removed: 0 };
+    }
+    const namespace = namespaceOf(inspection.sessionId);
+    let removed = 0;
+    let failed;
+    try {
+      const refs = (await refsUnder(policySession, repo, namespace)).filter(
+        (pair) => pair.name.startsWith(`${namespace}/`),
+      );
+      if (refs.length > 0) {
+        const script = refs.map((pair) => `delete ${pair.name} ${pair.sha}`).join('\n');
+        const result = await runGit(policySession, ['update-ref', '--stdin'], { cwd: repo.root, stdin: `${script}\n` });
+        if (result.code !== 0) failed = firstLine(result.stderr);
+        else removed = refs.length;
+      }
+    } catch (error) {
+      failed = errorCode(error);
+    }
+    // 私有索引没人再会用：它只是个几百字节的临时索引。它与 ref 是两件
+    // 事 —— ref 清单读不出来、`update-ref` 被拒，都不该让它留下。会话
+    // 删除是它唯一的清理时机：删掉之后没有第二次卸载通知，文件只会
+    // 在 `.git` 里一直躺着，于是文件数按"用过又删掉"的会话数单调增长。
+    await rm(path.join(repo.gitDir, `${INDEX_PREFIX}${refPart(inspection.sessionId)}`), { force: true });
+    // 顺手把同一个仓库里**别的**已删会话留下的索引收一遍：它们同样
+    // 等不到主人了，留在那里只是让 `.git` 越来越长。
+    await sweepOrphanIndexes(policySession, repo).catch(() => undefined);
+    return failed === undefined ? { removed, repo: repo.root } : { removed, repo: repo.root, failed };
+  };
+
+  /**
+   * 永久移除一个会话：它的产物、它的投影检查点，以及
+   * 每一条指向它的注册表记录，然后告诉已连接的浏览器半边列表
+   * 变了。本进程实体化过的会话默认会被拒绝，因为它的写入者
+   * 仍持有日志；`force` 先把它从本次运行中卸载，再删文件。
+   * @param {string} sessionId - 要移除的会话。
+   * @param {{force?: boolean, policySession?: string}} options - 是否卸载仍驻留的会话，以及用哪个会话的沙箱策略跑 Git。
+   * @returns {Promise<{inspection: object, evicted: object|undefined, snapshots: object}>} 本次移除所依据的检查结果、卸载做了什么，以及快照清理结果。
+   */
+  const removeSession = async (sessionId, options = {}) => {
+    let inspection = await inspectDeletion(sessionId);
+    let evicted;
+    if (inspection.resident) {
+      if (options.force !== true) throw new Error('该会话仍在本次 DSH 运行中驻留，重启后再删除；或加上 --force 卸载它。');
+      if (!inspection.evictable) {
+        throw new Error('该会话仍在本次 DSH 运行中驻留，而且找不到它的生命周期边界，只能重启 DSH 后再删。');
+      }
+      evicted = await evictSession(sessionId);
+      // 卸载之后重新检查：句柄若没关掉，文件会在下一次 flush 时
+      // 被重建，所以这里必须相信重新读到的驻留状态，而不是猜测。
+      inspection = await inspectDeletion(sessionId);
+      if (inspection.resident) {
+        const detail = evicted.failures.length > 0 ? `（${evicted.failures.join('；')}）` : '';
+        throw new Error(`没能把这个会话从本次运行中卸载${detail}，重启 DSH 后再删除。`);
+      }
+    }
+    if (inspection.directory !== undefined) await rm(inspection.directory, { recursive: true, force: true });
+    for (const checkpoint of inspection.cachePaths) await rm(checkpoint, { force: true });
+    await forgetSession(inspection);
+    const snapshots = await forgetSnapshots(inspection, options.policySession ?? inspection.sessionId);
+    // 宿主广播的出厂事件。本插件自己的浏览器半边并不监听它 —— 那条
+    // 菜单路径已经自己调用了 `sessions.refresh()`，这里发事件只是让
+    // 其他监听者（以及将来的实现）也能知道这一行没了。持久层不再
+    // 列出该会话，所以下一次列表基线也无法把这行带回来。
+    ctx.emit('api-session/removed', sessionId);
+    return { inspection, evicted, snapshots };
+  };
+
+  /**
+   * 解析一行 `/delete-session`：`--id <sessionId>` 以及可选的
+   * `--plan`、`--force`。不可用的参数是错误，绝不静默回落 ——
+   * 删除是永久的，所以没有值的 `--id` 绝不能挑一个会话。
+   * @param {unknown} line - 原始命令输入。
+   * @returns {{sessionId?: string, plan: boolean, force: boolean, error?: string}} 请求。
+   */
+  const parseDeleteLine = (line) => {
+    const request = { sessionId: undefined, plan: false, force: false, error: undefined };
+    const tokens = tokenize(line);
+    for (let position = 0; position < tokens.length; position += 1) {
+      const token = tokens[position];
+      if (token === '--plan') {
+        request.plan = true;
+        continue;
+      }
+      if (token === '--force') {
+        request.force = true;
+        continue;
+      }
+      if (token !== '--id') {
+        request.error = `未知参数 ${token}。`;
+        return request;
+      }
+      const value = tokens[position + 1];
+      if (value === undefined || value === '' || value.startsWith('--')) {
+        request.error = '--id 需要一个会话 ID。';
+        return request;
+      }
+      request.sessionId = value;
+      position += 1;
+    }
+    if (request.sessionId === undefined) request.error = '需要 --id <会话 ID>。';
+    return request;
+  };
+
+
+  return { inspectDeletion, describeDeletion, removeSession, parseDeleteLine };
+}

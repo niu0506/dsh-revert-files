@@ -2592,6 +2592,128 @@ await harness('the orphan-index harness', orphanIndexOnce, (value) => {
   check('the orphan-index harness logged no snapshot warning', value.warnings.length === 0, JSON.stringify(value.warnings));
 });
 
+/**
+ * 会话被删掉之后，它的私有索引不该继续躺在 `.git` 里。
+ *
+ * 旧判据对所有无主索引一视同仁地要求"一天没动过"，于是**每删掉一个
+ * 会话就永久留下一份索引**：删除之后没人再写它，ref 还可能挂着让它
+ * 不算孤儿 —— `.git` 里的文件数按"用过又删掉"的会话数单调增长。
+ * 现在归属已知：持久层里没有的会话，半刻钟宽限之后就删。
+ */
+const deadIndexOnce = async () => {
+  const sessionId = 'session-dead-index';
+  const repo = seedRepo({ prefix: 'dsh-revert-dead-index-', seed: { 'f.txt': 'v0\n' } });
+  git(['commit', '-qm', 'init'], repo);
+  const { session } = fakeSession({ sessionId, cwd: repo, mode: 'plain' });
+  const services = {
+    sessionPersistence: {
+      async list() {
+        return [{ header: { id: sessionId } }];
+      },
+    },
+  };
+  const { ctx, handlers, commands, warnings } = makeContext({ sessionId, session, services });
+  apply(ctx);
+  handlers.get('session/event')(session, { type: 'turn/start', seq: 0, time: 0, data: { turn: 1 } });
+  await waitForTurnRef(repo, 1, warnings);
+
+  const gitDir = path.join(repo, '.git');
+  const dead = path.join(gitDir, `dsh-revert-files.index.${refPart('session-gone-yesterday')}`);
+  const fresh = path.join(gitDir, `dsh-revert-files.index.${refPart('session-gone-just-now')}`);
+  const mine = path.join(gitDir, `dsh-revert-files.index.${refPart(sessionId)}`);
+  fs.writeFileSync(dead, '');
+  fs.writeFileSync(fresh, '');
+  const twentyMinutesAgo = new Date(Date.now() - 20 * 60 * 1000);
+  fs.utimesSync(dead, twentyMinutesAgo, twentyMinutesAgo);
+
+  const handler = commands.find((definition) => definition.name === COMMAND)?.handler;
+  const gc = await handler({ agent: { id: sessionId }, rawInput: '--gc' });
+  const result = {
+    deadGone: !fs.existsSync(dead),
+    freshKept: fs.existsSync(fresh),
+    mineKept: fs.existsSync(mine),
+    outcomeText: String(gc?.text ?? ''),
+    warnings,
+  };
+  fs.rmSync(repo, { recursive: true, force: true });
+  return result;
+};
+
+await harness('the deleted-session index harness', deadIndexOnce, (value) => {
+  check('a dead session index goes without waiting a day', value.deadGone === true, value.outcomeText);
+  check('a just-written dead index survives the grace window', value.freshKept === true, value.outcomeText);
+  check('the live private index is untouched', value.mineKept === true, value.outcomeText);
+  check('the deleted-session index harness logged no snapshot warning', value.warnings.length === 0, JSON.stringify(value.warnings));
+});
+
+/**
+ * 会话卸载时就该把自己的私有索引带走。
+ *
+ * 这是"调用没失败、也没有人手工跑 `--gc`"的那条路径：会话不再被打开，
+ * 文件却一直留在 `.git` 里。夹具同时摆出一份**刚写的**自身索引
+ * （卸载必须立刻删掉它，不能再等半刻钟）、一个已删除会话的旧索引，
+ * 以及一个活着的别的会话的索引（不能动）。
+ */
+const disposedIndexOnce = async () => {
+  const sessionId = 'session-disposed-index';
+  const repo = seedRepo({ prefix: 'dsh-revert-disposed-index-', seed: { 'f.txt': 'v0\n' } });
+  git(['commit', '-qm', 'init'], repo);
+  const alive = 'session-still-here';
+  const services = {
+    sessionPersistence: {
+      async list() {
+        return [{ header: { id: sessionId } }, { header: { id: alive } }];
+      },
+    },
+  };
+  const { session } = fakeSession({ sessionId, cwd: repo, mode: 'plain' });
+  const { ctx, handlers, warnings } = makeContext({ sessionId, session, services });
+  apply(ctx);
+  handlers.get('session/event')(session, { type: 'turn/start', seq: 0, time: 0, data: { turn: 1 } });
+  await waitForTurnRef(repo, 1, warnings);
+
+  const gitDir = path.join(repo, '.git');
+  const mine = path.join(gitDir, `dsh-revert-files.index.${refPart(sessionId)}`);
+  const dead = path.join(gitDir, `dsh-revert-files.index.${refPart('session-deleted-earlier')}`);
+  const others = path.join(gitDir, `dsh-revert-files.index.${refPart(alive)}`);
+  const twentyMinutesAgo = new Date(Date.now() - 20 * 60 * 1000);
+  for (const [file, stamp] of [
+    [mine, undefined],
+    [dead, twentyMinutesAgo],
+    [others, twentyMinutesAgo],
+  ]) {
+    fs.writeFileSync(file, '');
+    if (stamp !== undefined) fs.utimesSync(file, stamp, stamp);
+  }
+
+  handlers.get('session/disposed')({ id: sessionId });
+  // 卸载路径是后置的、不可等待的清理：给到一个上限，等文件真的消失。
+  const deadline = Date.now() + 20_000;
+  let removed = false;
+  while (Date.now() < deadline) {
+    if (!fs.existsSync(mine)) {
+      removed = true;
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  const result = {
+    mineGone: removed,
+    deadGone: !fs.existsSync(dead),
+    othersKept: fs.existsSync(others),
+    warnings,
+  };
+  fs.rmSync(repo, { recursive: true, force: true });
+  return result;
+};
+
+await harness('the disposed-session index harness', disposedIndexOnce, (value) => {
+  check('unloading a session removes its own index', value.mineGone === true, 'the index survived the dispose');
+  check('it also clears indexes of sessions that are already gone', value.deadGone === true, 'the dead index survived');
+  check("a live session's index is left alone", value.othersKept === true, 'a live index was deleted');
+  check('the disposed-session index harness logged no snapshot warning', value.warnings.length === 0, JSON.stringify(value.warnings));
+});
+
 // --- 回收参数的拒绝路径 ---------------------------------------------------
 const gcRefusals = async () => {
   const sessionId = 'session-gc-refuse';
