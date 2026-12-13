@@ -6,7 +6,7 @@
  */
 import { CONVERSATION_EVENT_TYPE, CONVERSATION_SOURCE_KIND, MAX_HIDDEN_TURNS } from '../shared/contract.js';
 
-import { errorCode, isPositiveTurn, isRecord, refPart } from './util.js';
+import { errorReason, isPositiveTurn, isRecord, refPart } from './util.js';
 
 export function createConversation({ ctx, stateFor, snapshotTurns }) {
   // ---------------------------------------------------------------------------
@@ -208,7 +208,7 @@ export function createConversation({ ctx, stateFor, snapshotTurns }) {
         },
       );
     } catch (error) {
-      return { kind: 'failed', reason: errorCode(error) };
+      return { kind: 'failed', reason: errorReason(error) };
     }
     return { kind: 'reverted', from: turn, to };
   };

@@ -9,7 +9,7 @@ import path from 'node:path';
 
 import { REF_ROOT, INDEX_PREFIX } from './repo.js';
 import { parseRefPairs } from './parse.js';
-import { countKind, errorCode, isPositiveTurn, isRecord, refPart } from './util.js';
+import { countKind, errorReason, isPositiveTurn, isRecord, refPart } from './util.js';
 import {
   DEAD_INDEX_GRACE_MS,
   INDEX_SWEEP_INTERVAL_MS,
@@ -561,7 +561,7 @@ export function createSnapshots({ ctx, states, stateFor, withLock, repoFor, name
       try {
         await gitOk(sessionId, ['update-ref', '--stdin'], { cwd: repo.root, stdin: `${script}\n` });
       } catch (error) {
-        return { kind: 'error', text: `回收失败，没有删除任何 ref：${errorCode(error)}。` };
+        return { kind: 'error', text: `回收失败，没有删除任何 ref：${errorReason(error)}。` };
       }
       for (const item of aged) {
         if (item.kind === 'turn') {
@@ -614,7 +614,7 @@ export function createSnapshots({ ctx, states, stateFor, withLock, repoFor, name
         await gitOk(sessionId, ['gc', '--prune=now', '--quiet'], { cwd: repo.root });
         lines.push('  已运行 git gc --prune=now，对象库随之收缩。');
       } catch (error) {
-        lines.push(`  git gc 没能完成：${errorCode(error)}；ref 已经删掉了，稍后自己跑一次 git gc --prune=now 也一样。`);
+        lines.push(`  git gc 没能完成：${errorReason(error)}；ref 已经删掉了，稍后自己跑一次 git gc --prune=now 也一样。`);
       }
     } else if (removed > 0) {
       lines.push('  想立刻腾出空间：/revert --gc --prune（会代跑一次 git gc --prune=now）。');

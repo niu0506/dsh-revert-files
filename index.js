@@ -37,7 +37,7 @@
 
 import { rm } from 'node:fs/promises';
 
-import { isRecord, isPositiveTurn, errorCode } from './src/host/util.js';
+import { isRecord, isPositiveTurn, errorReason } from './src/host/util.js';
 import { createGit } from './src/host/git.js';
 import { createRepo } from './src/host/repo.js';
 import { createSnapshots } from './src/host/snapshot.js';
@@ -120,13 +120,27 @@ export function apply(ctx) {
     return typeof initiator?.id === 'string' && initiator.id !== '' ? initiator.id : undefined;
   };
 
+  /**
+   * 一个会话当前的工作目录，也就是 Git 应该在上面动手的那个检出。
+   *
+   * `workingDirectory.get(session)` 是宿主的投影式目录，也是工作树
+   * 感知的那一层：DSH 0.3 的 `enter_worktree` / `exit_worktree` 内部
+   * 调用的正是 `workingDirectory.set(agent, path)`，进出工作树时移动的
+   * 就是这条投影（已对着 0.3.0-rc.1 的 `dsh-experimental-worktree` 核实）。
+   * 所以这里不需要再去读 `worktree` 投影来修正它 —— 那份投影在退出
+   * 工作树之后仍留着 `entered` 记录，拿它覆盖反而会把快照指向已经离开
+   * 的目录。
+   *
+   * @param {string} sessionId - 会话标识。
+   * @returns {string|undefined} 该会话当前检出目录；无法确定时为 undefined。
+   */
   const cwdOf = (sessionId) => {
     const session = ctx.get('sessions')?.get(sessionId);
     if (session === undefined) return undefined;
     const workingDirectory = ctx.get('workingDirectory');
     try {
       const current = workingDirectory?.get(session);
-      if (typeof current === 'string') return current;
+      if (typeof current === 'string' && current !== '') return current;
     } catch {
       // 回落到 header 的创建目录。
     }
@@ -199,7 +213,7 @@ export function apply(ctx) {
     ensureSnapshot(sessionId, turn).catch((error) => {
       if (state.warnedTurns.has(turn)) return;
       state.warnedTurns.add(turn);
-      ctx.logger?.warn?.(`revert-files: snapshot for turn ${turn} failed: ${errorCode(error)}`);
+      ctx.logger?.warn?.(`revert-files: snapshot for turn ${turn} failed: ${errorReason(error)}`);
     });
   };
 

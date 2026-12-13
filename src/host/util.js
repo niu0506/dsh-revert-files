@@ -29,6 +29,61 @@ export const isPositiveTurn = (value) => typeof value === 'number' && Number.isS
  */
 export const countKind = (items, kind) => items.filter((item) => item.kind === kind).length;
 
+/**
+ * 宿主错误码到用户可读原因的归一表。
+ *
+ * DSH 0.3.0-rc.1 起，工具失败会带回结构化的错误名与错误码，并且
+ * **一部分已有错误码改了名**（公告原文：“部分已有错误码已改名”）。
+ * 本插件把 `error.code` 直接拼进中文提示，所以不改这张表的话，
+ * 用户会在一句话正中间看到 `SUBPROCESS_RUNNER_IPC_FAILED` 这种新名字，
+ * 而不再是原来那句人话。
+ *
+ * 归一的目标不是抹掉诊断，而是把**已知**的宿主码翻成本插件一贯的
+ * 中文说法；未知的码依旧原样透传 —— 猜一个中文解释比露出原始码更糟，
+ * 那会让一次陌生的失败看起来像是已经解释清楚的失败。
+ *
+ * 键是码的完整形式；值是要替换成的中文原因。
+ * @type {Readonly<Record<string, string>>}
+ */
+const HOST_ERROR_LABELS = Object.freeze({
+  SUBPROCESS_SERVICE_MISSING: '子进程服务不可用',
+  SUBPROCESS_INVALID_ARGV: 'Git 命令参数不合法',
+  SUBPROCESS_EXECUTABLE_NOT_FOUND: '找不到 git 可执行文件',
+  SUBPROCESS_SPAWN_NOT_FOUND: '子进程入口缺失',
+  SUBPROCESS_SPAWN_FAILED: '启动 Git 进程失败',
+  SUBPROCESS_RUNNER_FAILED: 'Git 进程异常退出',
+  SUBPROCESS_RUNNER_IPC_FAILED: '与 Git 进程通信失败',
+  SUBPROCESS_PTY_UNAVAILABLE: '终端不可用',
+  ENOENT: '文件或命令不存在',
+});
+
+/**
+ * 把一个错误压成一行可显示的原因。
+ *
+ * 与 `errorCode` 的区别只有一处：已知的宿主编码会被翻成中文说法，
+ * 未知的码原样保留。所有面向用户的拼接都应该走这里；需要拿码做
+ * 分支判断的地方（例如 `NOT_A_GIT_REPOSITORY`）继续用 `errorCode`，
+ * 因为归一之后就不再是码了。
+ *
+ * @param {unknown} error - 捕获到的错误、错误码字符串或任意值。
+ * @returns {string} 一行原因，永不为空。
+ */
+export const errorReason = (error) => {
+  const raw = errorCode(error);
+  const mapped = HOST_ERROR_LABELS[raw];
+  if (mapped !== undefined) return mapped;
+  // 形如 `SUBPROCESS_RUNNER_FAILED: spawn git ENOENT` 的码前缀，
+  // 取冒号前的部分查表，后缀留着作为细节。
+  const separator = raw.indexOf(':');
+  if (separator > 0) {
+    const head = raw.slice(0, separator).trim();
+    const tail = raw.slice(separator + 1).trim();
+    const label = HOST_ERROR_LABELS[head];
+    if (label !== undefined) return tail === '' ? label : `${label}（${tail}）`;
+  }
+  return raw;
+};
+
 /** @param {unknown} error @returns {string} */
 export const errorCode = (error) => {
   if (isRecord(error)) {

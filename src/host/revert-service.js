@@ -7,7 +7,7 @@ import path from 'node:path';
 
 import { MAX_LISTED_FILES, MAX_LISTED_TURNS, MAX_SNAPSHOT_TURNS, MAX_UNDO_POINTS } from './limits.js';
 import { NO_SNAPSHOT_MESSAGE, NOT_A_REPOSITORY_MESSAGE, SPARSE_DIRTY_MESSAGE } from './messages.js';
-import { errorCode, isPositiveTurn } from './util.js';
+import { errorCode, errorReason, isPositiveTurn, isRecord } from './util.js';
 
 export function createRevertService({ ctx, stateFor, withLock, policyFor, repoFor, runGit, snapshotFor, snapshotForUndo, snapshotTurns, refreshIndex, changedPaths, renameSourceOf, casualtiesFor, restoreTree, restorePaths, revertConversation, reportConversation, collectSnapshots, sweepStaleIndexes }) {
   // ---------------------------------------------------------------------------
@@ -39,11 +39,65 @@ export function createRevertService({ ctx, stateFor, withLock, policyFor, repoFo
     return found.endsWith(`/${target}`);
   };
 
-  /** 把一个 `workspace/changes` 条目解析成其仓库相对路径和轮次。 */
+  /**
+   * 从会话日志里回读一条 `workspace/changes` 事件，取回它宣布过的轮次。
+   *
+   * 事件在 0.3 的日志里只带 `{ turn }`：文件清单与 cwd 只存在宿主
+   * 记录器的内存里（`workspaceChanges.summary()`）。所以这里能可靠找回
+   * 的是轮次；`files` 与 `cwd` 只在旧版日志真的写了它们时才带上。
+   *
+   * @param {string} sessionId - 该事件所属会话。
+   * @param {number} seq - 事件的 seq。
+   * @returns {{turn: number, files?: Array<any>, cwd?: string}|undefined} 事件里读到的部分。
+   */
+  const recoverSummaryFromLog = (sessionId, seq) => {
+    try {
+      const session = ctx.get('sessions')?.get(sessionId);
+      if (session === undefined) return undefined;
+      const event =
+        typeof session.eventAt === 'function'
+          ? session.eventAt(seq)
+          : Array.isArray(session.snapshotEvents?.())
+            ? session.snapshotEvents().find((candidate) => candidate?.seq === seq)
+            : undefined;
+      if (!isRecord(event) || event.type !== 'workspace/changes') return undefined;
+      const payload = isRecord(event.data) ? event.data : event;
+      if (!isPositiveTurn(payload.turn)) return undefined;
+      const files = Array.isArray(payload.files)
+        ? payload.files.filter((file) => isRecord(file) && typeof file.path === 'string' && file.path !== '')
+        : undefined;
+      const cwd = typeof payload.cwd === 'string' && payload.cwd !== '' ? payload.cwd : undefined;
+      return {
+        turn: payload.turn,
+        ...(files === undefined ? {} : { files }),
+        ...(cwd === undefined ? {} : { cwd }),
+      };
+    } catch {
+      return undefined;
+    }
+  };
+
+  /**
+   * 把一个 `workspace/changes` 条目解析成其仓库相对路径和轮次。
+   *
+   * 首选 `workspaceChanges.summary()`，那是宿主的权威记录：只有它持有
+   * 文件清单。它答不上来有两种情形，处理不同：
+   *
+   * - 记录器已空（重启之后），但日志里那条 `workspace/changes` 事件还在：
+   *   轮次找得回，文件清单找不回 —— 见 `recoverSummaryFromLog`。
+   * - DSH 0.3.0-rc.1 起工作区改动记录给每条 Git 命令定了 3 秒默认超时，
+   *   **超时的那一轮不追加事件**，日志里也没有可回读的东西。
+   *
+   * 两种都只影响单文件这一条入口；整轮回退走 `--turn`，不经过这里。
+   * 报错要说清楚是哪一种、还能怎么办，而不是笼统的「找不到记录」。
+   */
   const targetFromCoordinates = async (sessionId, seq, index) => {
     const changes = ctx.get('workspaceChanges');
-    const summary = changes?.summary(sessionId, seq);
+    const recorded = changes?.summary(sessionId, seq);
+    const summary = recorded !== undefined ? recorded : recoverSummaryFromLog(sessionId, seq);
     if (summary === undefined) return { error: 'no-recorded-summary' };
+    // 轮次找得回、清单找不到：下标无从对应，只能如实拒绝。
+    if (!Array.isArray(summary.files)) return { error: 'no-file-list', turn: summary.turn };
     const file = summary.files[index];
     if (file === undefined) return { error: 'no-such-file-index' };
     const repo = await repoFor(sessionId);
@@ -112,7 +166,9 @@ export function createRevertService({ ctx, stateFor, withLock, policyFor, repoFo
       case 'outside-repository':
         return '该文件不在当前 Git 仓库内，Git 快照覆盖不到它。';
       case 'no-recorded-summary':
-        return '找不到该文件所属的变更记录。';
+        return '找不到该文件所属的变更记录：宿主没有记下这一轮的改动清单（大仓库里记录 Git 改动超过 3 秒就会被跳过）。改用 /revert --plan --turn N 按整轮预览与回退。';
+      case 'no-file-list':
+        return '这一轮的改动清单只存在于当时运行的宿主里，重启后已取不到。改用 /revert --plan --turn N 按整轮预览与回退。';
       case 'no-such-file-index':
         return '该变更记录里没有这个文件下标。';
       case 'not-tracked-by-git':
@@ -357,6 +413,8 @@ export function createRevertService({ ctx, stateFor, withLock, policyFor, repoFo
     try {
       repo = await repoFor(sessionId);
     } catch (error) {
+      // 分支判断必须用原始码：`NOT_A_GIT_REPOSITORY` 是本插件自己造的，
+      // 归一成中文之后就再也认不出来了。
       const reason = errorCode(error);
       return reason.startsWith('NOT_A_GIT_REPOSITORY') ? NOT_A_REPOSITORY_MESSAGE : `无法使用 Git：${reason}。`;
     }
@@ -372,7 +430,7 @@ export function createRevertService({ ctx, stateFor, withLock, policyFor, repoFo
     try {
       await refreshIndex(sessionId, repo);
     } catch (error) {
-      refreshError = errorCode(error);
+      refreshError = errorReason(error);
     }
     for (const turn of shown) {
       const tree = await snapshotFor(sessionId, turn);
@@ -384,7 +442,7 @@ export function createRevertService({ ctx, stateFor, withLock, policyFor, repoFo
         try {
           summary = describeCounts(await changedPaths(sessionId, repo, tree, false));
         } catch (error) {
-          summary = `无法比较：${errorCode(error)}`;
+          summary = `无法比较：${errorReason(error)}`;
         }
       }
       lines.push(`${describeTurn(turn)} · ${tree.slice(0, 12)} — ${summary}`);
@@ -586,15 +644,16 @@ export function createRevertService({ ctx, stateFor, withLock, policyFor, repoFo
         return outcome;
       });
     } catch (error) {
-      const reason = errorCode(error);
+      // 两个分支看的是原始码，展示给用户的那句才归一。
+      const code = errorCode(error);
       // 稀疏检出里 cone 外的路径一有改动，`add -A` 就以 128 失败。原文对
       // 用户毫无意义，换成一条能照着做的说明；其余失败照旧透传诊断。
-      if (reason.includes('SPARSE_PATHSPEC_REFUSED')) {
+      if (code.includes('SPARSE_PATHSPEC_REFUSED')) {
         return { kind: 'error', text: SPARSE_DIRTY_MESSAGE };
       }
       return {
         kind: 'error',
-        text: reason.startsWith('NOT_A_GIT_REPOSITORY') ? NOT_A_REPOSITORY_MESSAGE : `回退失败：${reason}`,
+        text: code.startsWith('NOT_A_GIT_REPOSITORY') ? NOT_A_REPOSITORY_MESSAGE : `回退失败：${errorReason(error)}`,
       };
     }
   };

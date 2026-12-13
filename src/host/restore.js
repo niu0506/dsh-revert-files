@@ -8,7 +8,7 @@ import { rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 
 import { parseNameStatus } from './parse.js';
-import { errorCode } from './util.js';
+import { errorReason } from './util.js';
 
 export function createRestore({ ctx, repoFor, runGit, gitOk, pinUndo }) {
   /** 让私有索引与工作区保持同步。 */
@@ -136,7 +136,7 @@ export function createRestore({ ctx, repoFor, runGit, gitOk, pinUndo }) {
     try {
       return { paths: await ignoredCasualtiesOf(sessionId, repo, changed), complete: true };
     } catch (error) {
-      ctx.logger?.warn?.(`revert-files: ignored-file casualties could not be listed: ${errorCode(error)}`);
+      ctx.logger?.warn?.(`revert-files: ignored-file casualties could not be listed: ${errorReason(error)}`);
       return { paths: [], complete: false };
     }
   };
@@ -219,7 +219,7 @@ export function createRestore({ ctx, repoFor, runGit, gitOk, pinUndo }) {
             reverted.push({ path: item.displayPath, action: 'deleted' });
           }
         } catch (error) {
-          skipped.push({ path: item.displayPath, reason: errorCode(error) });
+          skipped.push({ path: item.displayPath, reason: errorReason(error) });
         }
       }
     } finally {

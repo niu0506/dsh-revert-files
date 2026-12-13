@@ -19,7 +19,45 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { apply } from '../index.js';
+import { errorCode, errorReason } from '../src/host/util.js';
 import { check, report } from './harness.mjs';
+
+// ---------------------------------------------------------------------------
+// 错误原因的归一（DSH 0.3.0-rc.1 起宿主的工具错误码有一部分改了名）
+// ---------------------------------------------------------------------------
+
+{
+  // 已知的宿主码翻成中文，用户不会在一句话正中间看到 SUBPROCESS_*。
+  const known = errorReason({ code: 'SUBPROCESS_EXECUTABLE_NOT_FOUND' });
+  check('a known host code becomes a readable reason', known === '找不到 git 可执行文件', known);
+
+  // 码后面还跟着细节时，细节要留着。
+  const withDetail = errorReason({ code: 'SUBPROCESS_RUNNER_FAILED: fatal: not a git repository' });
+  check(
+    'a host code keeps its trailing detail',
+    withDetail === 'Git 进程异常退出（fatal: not a git repository）',
+    withDetail,
+  );
+
+  // 未知的码原样透传：猜一个中文解释比露出原始码更糟。
+  const unknown = errorReason({ code: 'SOMETHING_NEW_FROM_A_LATER_DSH' });
+  check('an unknown code passes through untouched', unknown === 'SOMETHING_NEW_FROM_A_LATER_DSH', unknown);
+
+  // 分支判断必须仍然看得见原始码。
+  check(
+    'errorCode still reports the raw code for branching',
+    errorCode({ message: 'NOT_A_GIT_REPOSITORY: nope' }).startsWith('NOT_A_GIT_REPOSITORY') === true,
+  );
+
+  // 插件自己的中文原因不该被二次翻译。
+  const plain = errorReason('工作区不是 Git 仓库');
+  check('a plain message is not translated', plain === '工作区不是 Git 仓库', plain);
+
+  // 异常对象没有 code 时退回 message。
+  const fromMessage = errorReason(new Error('spawn git ENOENT'));
+  check('an error without a code falls back to its message', fromMessage === 'spawn git ENOENT', fromMessage);
+}
+
 
 const COMMAND = 'revert';
 /** Host 用来标记一次对话回滚的消息来源种类。 */
@@ -739,6 +777,89 @@ await harness('the overlapping-restore harness', raceOnce, (race) => {
   check('an overlapping restore keeps its own turn bytes', race.a === 'a1\n', `${JSON.stringify(race.a)} ${race.report}`);
   check('the other overlapping restore keeps its own turn bytes', race.b === 'b2\n', `${JSON.stringify(race.b)} ${race.report}`);
   check('the race harness logged no snapshot warning', race.warnings.length === 0, JSON.stringify(race.warnings));
+});
+
+/**
+ * `workspaceChanges` 缺席时，单文件回退的坐标必须能从日志里重建。
+ *
+ * DSH 0.3.0-rc.1 起工作区改动记录给每条 Git 命令定了 3 秒超时，
+ * 超时的那一轮会跳过改动卡片，于是 `workspaceChanges.summary()` 返回
+ * undefined。记录器也只活在本次运行里，重启后同样的 seq 已经无主。
+ * 两种情况都不该把一次可以恢复的操作说成不可恢复。
+ */
+const coordinateFallbackOnce = async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-revert-coord-'));
+  const sessionId = 'session-coord-fallback';
+  git(['init', '-q'], repo);
+  fs.writeFileSync(path.join(repo, 'kept.txt'), 'before\n');
+  fs.writeFileSync(path.join(repo, 'doomed.txt'), 'before\n');
+  git(['add', '-A'], repo);
+  git(['commit', '-qm', 'base'], repo);
+
+  const { session, push } = fakeSession({ sessionId, cwd: repo });
+  const emit = (event) => {
+    push(event);
+    handlers.get('session/event')(session, event);
+  };
+
+  // 刻意不提供 `workspaceChanges`：这正是超时/重启之后的现场。
+  const { ctx, handlers, commands, warnings } = makeContext({ sessionId, session });
+  apply(ctx);
+  const asAgent = (rawInput) =>
+    commands.find((definition) => definition.name === COMMAND)?.handler({ agent: { id: sessionId }, rawInput });
+
+  emit({ type: 'turn/start', seq: 0, time: 0, data: { turn: 1 } });
+  await waitForTurnRef(repo, 1, warnings);
+
+  // 这一轮的改动由 `workspace/changes` 事件宣布，记录器却答不上来。
+  fs.writeFileSync(path.join(repo, 'doomed.txt'), 'after\n');
+  const announce = (seq, data) =>
+    push({ type: 'workspace/changes', seq, time: 0, data });
+
+  // 0.3 的日志形状：事件只带轮次，清单只在宿主内存里。
+  announce(1, { turn: 1 });
+  // 旧版日志把清单也写进了事件。
+  announce(2, { turn: 1, cwd: repo, files: [{ path: 'doomed.txt', display: 'doomed.txt' }, { path: 'kept.txt' }] });
+  // 超时的那一轮：日志里什么都没有。
+
+  const value = {
+    bare: await asAgent('--seq 1 --index 0'),
+    listed: await asAgent('--seq 2 --index 0 --plan'),
+    refused: await asAgent('--seq 2 --index 9'),
+    absent: await asAgent('--seq 7 --index 0'),
+    doomed: fs.readFileSync(path.join(repo, 'doomed.txt'), 'utf8'),
+    warnings,
+  };
+  fs.rmSync(repo, { recursive: true, force: true });
+  return value;
+};
+
+await harness('the coordinate-fallback harness', coordinateFallbackOnce, (fallback) => {
+  const text = (outcome) => String(outcome?.text ?? '');
+  // 三种情形各说各的，都指向按整轮回退这条仍然可走的路。
+  check(
+    'a log without the file list names the restart cause',
+    text(fallback.bare).includes('重启后已取不到') && text(fallback.bare).includes('--turn N'),
+    text(fallback.bare),
+  );
+  check(
+    'a log that carries the list still resolves the coordinate',
+    fallback.listed?.kind === 'success' && text(fallback.listed).includes('doomed.txt'),
+    text(fallback.listed),
+  );
+  check(
+    'an out-of-range index is still refused',
+    text(fallback.refused).includes('没有这个文件下标'),
+    text(fallback.refused),
+  );
+  check(
+    'a skipped recording names the timeout and the whole-turn route',
+    text(fallback.absent).includes('3 秒') && text(fallback.absent).includes('--turn N'),
+    text(fallback.absent),
+  );
+  // 预览不改动任何东西。
+  check('the plans change nothing', fallback.doomed === 'after\n', fallback.doomed);
+  check('the fallback logged no snapshot warning', fallback.warnings.length === 0, JSON.stringify(fallback.warnings));
 });
 
 await harness('the working-directory harness', cwdSwitchOnce, (switched) => {

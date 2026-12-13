@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "description": "Restores the worktree and the conversation to their state before an Agent turn, from Git snapshots taken at the start of every turn, from the user message row, the change review tab, the /revert command, and the revert_files tool.",
+  "engines": {
+    "dsh": "^0.3.0-rc.1"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

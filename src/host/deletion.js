@@ -9,7 +9,7 @@ import path from 'node:path';
 import { formatBytes } from './format.js';
 import { tokenize } from './parse.js';
 import { INDEX_PREFIX } from './repo.js';
-import { encodeSegment, errorCode, isRecord, refPart } from './util.js';
+import { encodeSegment, errorReason, isRecord, refPart } from './util.js';
 
 export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOrphanIndexes, namespaceOf }) {
   // ---------------------------------------------------------------------------
@@ -354,7 +354,7 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
         else removed = refs.length;
       }
     } catch (error) {
-      failed = errorCode(error);
+      failed = errorReason(error);
     }
     // 私有索引没人再会用：它只是个几百字节的临时索引。它与 ref 是两件
     // 事 —— ref 清单读不出来、`update-ref` 被拒，都不该让它留下。会话
@@ -401,7 +401,17 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
     // 菜单路径已经自己调用了 `sessions.refresh()`，这里发事件只是让
     // 其他监听者（以及将来的实现）也能知道这一行没了。持久层不再
     // 列出该会话，所以下一次列表基线也无法把这行带回来。
-    ctx.emit('api-session/removed', sessionId);
+    //
+    // DSH 0.3.0-rc.1 起 `ctx.emit()` 会跑完所有监听器再**聚合抛错**
+    // （公告：Cordis 4.0.0-rc.12 适配）。删除已经完成，任何一个第三方
+    // 监听器抛出的异常都会让这次删除以失败收场，而文件其实早就没了 ——
+    // 用户会以为没删掉，再删一次又找不到会话。所以这里吞掉广播阶段的
+    // 异常，只记一条日志：广播是通知，不是删除的一部分。
+    try {
+      ctx.emit('api-session/removed', sessionId);
+    } catch (error) {
+      ctx.logger?.warn?.(`revert-files: api-session/removed broadcast failed after deleting ${sessionId}: ${errorReason(error)}`);
+    }
     return { inspection, evicted, snapshots };
   };
 
