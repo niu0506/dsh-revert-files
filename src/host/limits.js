@@ -46,8 +46,9 @@ export const DEAD_INDEX_GRACE_MS = 15 * 60 * 1000;
 /**
  * 两次顺手清扫之间至少隔多久。
  *
- * 清扫本身按 `ORPHAN_INDEX_AGE_MS` 判"算不算垃圾"，两个门槛是同一个：
- * 只有一天没被动过、又没有 ref 撑腰的索引才会被删。这个间隔只是限流 ——
- * 每次动过工作区的请求都扫一遍 Git 目录没有必要。
+ * 清扫本身按 `orphanIndexFiles` 的判据决定"算不算垃圾"：无主的临时
+ * 索引/锁、以及已删除会话的索引，用 `DEAD_INDEX_GRACE_MS`；只有归属不明
+ * 的才退回 `ORPHAN_INDEX_AGE_MS`。这个间隔只是限流 —— 每次动过工作区的
+ * 请求都扫一遍 Git 目录没有必要。
  */
 export const INDEX_SWEEP_INTERVAL_MS = 60 * 60 * 1000;

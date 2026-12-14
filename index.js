@@ -51,9 +51,6 @@ import { registerRevertTool, registerCommands } from './src/host/registrations.j
 /** 本插件缺失就无法工作的服务。 */
 export const inject = ['fs', 'tools', 'commands'];
 
-
-
-
 export function apply(ctx) {
   /**
    * @typedef {object} SessionState

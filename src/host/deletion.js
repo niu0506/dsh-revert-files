@@ -9,7 +9,26 @@ import path from 'node:path';
 import { formatBytes } from './format.js';
 import { tokenize } from './parse.js';
 import { INDEX_PREFIX } from './repo.js';
-import { encodeSegment, errorReason, isRecord, refPart } from './util.js';
+import { encodeSegment, errorReason, firstLine, isRecord, refPart } from './util.js';
+
+/**
+ * 一次删除结果的报告正文：命令通道与 Remote 通道共用同一份措辞。
+ * @param {{inspection: object, evicted: object|undefined, terminals: {closed: string[], failures: string[]}, snapshots: object}} result - `removeSession` 的结果。
+ * @returns {string[]} 报告行。
+ */
+export const describeRemoval = ({ inspection, evicted, terminals, snapshots }) => {
+  const lines = [`已永久删除会话 ${inspection.sessionId}。`];
+  if (evicted !== undefined) lines.push('删除前已把这个会话从本次 DSH 运行中卸载。');
+  if (terminals.closed.length > 0) lines.push(`已关闭它的 ${terminals.closed.length} 个 Agent 终端。`);
+  for (const failure of terminals.failures) lines.push(failure);
+  if (inspection.directory !== undefined) lines.push(`目录已移除：${inspection.directory}`);
+  if (snapshots.removed > 0) {
+    lines.push(`顺带清掉了它在 ${snapshots.repo} 里的 ${snapshots.removed} 条快照 ref 与私有索引。`);
+  } else if (snapshots.failed !== undefined) {
+    lines.push(`它在 ${snapshots.repo} 里的快照没能清掉（${snapshots.failed}），之后可用 /revert --gc 补一次。`);
+  }
+  return lines;
+};
 
 export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOrphanIndexes, namespaceOf }) {
   // ---------------------------------------------------------------------------
@@ -294,6 +313,43 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
   };
 
   /**
+   * 投影缓存（`session_projcache` 域）的清理句柄。
+   *
+   * 优先走宿主的存储域服务：`storageDomain.get('session_projcache')` 返回的
+   * 就是 `sessionProjectionCache` 打开的那个域，`table('sessions')` 是它的
+   * 逐会话记录表，`delete(id)` 会走**后端自己的**删除协议（随附 json 后端
+   * 的 `per-record` 布局就是删掉 `<id>.json` 那个文档）。因此这条路不读任何
+   * 私有 `root`，也不猜 `<root>/session_projcache/sessions/<id>.json` 的
+   * 布局 —— 换后端、换布局都不用改这里。
+   *
+   * 拿不到（宿主没装投影缓存服务、没有 `storageDomain`，或域/表形态不符）
+   * 时返回 undefined，让调用方退回旧的"猜根 + 拼路径"兜底。
+   * @returns {{has: (sessionId: string) => boolean, remove: (sessionId: string) => Promise<boolean>}|undefined}
+   *   清理句柄；不可用时 undefined。
+   */
+  const projectionCacheStore = () => {
+    let domain;
+    try {
+      domain = ctx.get('storageDomain')?.get?.('session_projcache');
+    } catch {
+      return undefined;
+    }
+    if (domain === undefined || domain === null) return undefined;
+    let table;
+    try {
+      table = typeof domain.table === 'function' ? domain.table('sessions') : undefined;
+    } catch {
+      return undefined;
+    }
+    if (table === undefined || table === null) return undefined;
+    if (typeof table.get !== 'function' || typeof table.delete !== 'function') return undefined;
+    return {
+      has: (sessionId) => table.get(sessionId) !== undefined,
+      remove: (sessionId) => table.delete(sessionId),
+    };
+  };
+
+  /**
    * 一次删除会移除什么，以及它究竟能否运行。这里不
    * 触碰任何东西：浏览器半边把它作为确认卡片的主体显示，所以
    * 拒绝必须以报告形式出现，而不是抛出的错误。
@@ -325,11 +381,19 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
       // 自己根之外的路径交给递归删除。
       if (!resolved.startsWith(root + path.sep)) throw new Error('会话目录不在会话根内，拒绝删除。');
     }
-    // 同样的道理：投影缓存的根读不出来，就无法确认它的检查点会被
-    // 一起清掉 —— 那份文档里留着标题和首个提示词。
-    if (!storageRootsOf().readable) {
-      throw new Error('无法定位会话的投影缓存（宿主版本的存储布局变了），拒绝删除。');
+    // 投影缓存优先按"域 + 表"清理（见 projectionCacheStore）：这条路不
+    // 依赖后端的私有 `root`，也不猜 `<root>/session_projcache/…` 布局。
+    // 拿不到域时才退回旧的"猜根 + 拼路径"，并在那种情况下坚持 fail-closed
+    // —— 读不到根意味着我们无法确认那份含标题/首个提示词的文档会被清掉。
+    const cache = projectionCacheStore();
+    let cachePaths = [];
+    if (cache === undefined) {
+      if (!storageRootsOf().readable) {
+        throw new Error('无法定位会话的投影缓存（宿主版本的存储布局变了），拒绝删除。');
+      }
+      cachePaths = projectionCheckpointsOf(sessionId);
     }
+    const hasCache = cache !== undefined ? cache.has(sessionId) : cachePaths.length > 0;
     return {
       sessionId,
       directory,
@@ -340,7 +404,9 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
       resident: live?.get?.(sessionId) !== undefined,
       /** 能找到可卸载的生命周期边界，删除才可能强制进行。 */
       evictable: lifecycleDisposers(sessionId).length > 0,
-      cachePaths: projectionCheckpointsOf(sessionId),
+      /** 这个会话是否真的有一条投影缓存记录要删。 */
+      hasCache,
+      cachePaths,
       cwd: typeof header.cwd === 'string' && header.cwd !== '' ? header.cwd : undefined,
       terminals: terminalCounts(sessionId),
     };
@@ -381,7 +447,11 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
         return lines.join('\n');
       }
     }
-    if (inspection.directory === undefined && inspection.cachePaths.length === 0) {
+    // `hasCache` 是权威判断：域管理的缓存用 `hasCache`，回退路径用
+    // `cachePaths`。旧检查形状没有 `hasCache` 时按路径数组兜底。
+    const hasCache =
+      inspection.hasCache === true || (Array.isArray(inspection.cachePaths) && inspection.cachePaths.length > 0);
+    if (inspection.directory === undefined && !hasCache) {
       lines.push('这个会话没有落盘数据可删。');
       return lines.join('\n');
     }
@@ -492,7 +562,19 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
       }
     }
     if (inspection.directory !== undefined) await rm(inspection.directory, { recursive: true, force: true });
-    for (const checkpoint of inspection.cachePaths) await rm(checkpoint, { force: true });
+    // 投影缓存：有存储域就通过域的表删除（后端自己决定落在哪个文件）；
+    // 否则退回旧的按候选路径逐个删除。缓存是派生的可丢弃数据 —— 删不掉
+    // 只会留一条陈旧记录、下一次冷读会重建，不该把一次已完成的删除判成失败。
+    const cache = projectionCacheStore();
+    if (cache !== undefined) {
+      try {
+        await cache.remove(sessionId);
+      } catch (error) {
+        ctx.logger?.warn?.(`revert-files: projection cache delete failed for ${sessionId}: ${errorReason(error)}`);
+      }
+    } else {
+      for (const checkpoint of inspection.cachePaths) await rm(checkpoint, { force: true });
+    }
     await forgetSession(inspection);
     const snapshots = await forgetSnapshots(inspection, options.policySession ?? inspection.sessionId);
     // 宿主广播的出厂事件。本插件自己的浏览器半边并不监听它 —— 那条
@@ -548,7 +630,6 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
     if (request.sessionId === undefined) request.error = '需要 --id <会话 ID>。';
     return request;
   };
-
 
   return { inspectDeletion, describeDeletion, removeSession, parseDeleteLine };
 }

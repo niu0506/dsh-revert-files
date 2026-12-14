@@ -9,7 +9,7 @@ import path from 'node:path';
 
 import { REF_ROOT, INDEX_PREFIX } from './repo.js';
 import { parseRefPairs } from './parse.js';
-import { countKind, errorReason, isPositiveTurn, isRecord, refPart } from './util.js';
+import { countKind, errorReason, firstLine, isPositiveTurn, isRecord, refPart } from './util.js';
 import {
   DEAD_INDEX_GRACE_MS,
   INDEX_SWEEP_INTERVAL_MS,
@@ -56,7 +56,11 @@ export function createSnapshots({ ctx, states, stateFor, withLock, repoFor, name
     // 不这样做的话，ref 会随每一轮无限增长，而 ref 固定的对象 `git gc`
     // 剪不到 —— 磁盘只涨不落。失败不影响这一轮：快照已经落盘，
     // 回收只是下一轮的事。
-    void pruneAgedSnapshot(sessionId, turn, repo).catch(() => undefined);
+    //
+    // 在锁内 `await` 它，而不是发完就走：这条 `update-ref -d` 和其它插件
+    // Git 操作共用同一个仓库，放到锁外执行就会和下一次快照/回退的 ref
+    // 查询交错。它只多一次已存在的 git 调用，失败也照旧被吞掉。
+    await pruneAgedSnapshot(sessionId, turn, repo).catch(() => undefined);
     return sha;
   };
 
@@ -85,26 +89,31 @@ export function createSnapshots({ ctx, states, stateFor, withLock, repoFor, name
   };
 
   /**
+   * 解析一个 ref 指向的 tree，并带回读取时的仓库代数，供缓存判断。
+   * `snapshotFor` 与 `snapshotForUndo` 共用这一段解析。
+   * @returns {Promise<{sha: string, generation: number}|undefined>} tree 与代数；ref 不存在时 undefined。
+   */
+  const resolveTreeRef = async (sessionId, ref) => {
+    const repo = await repoFor(sessionId);
+    const generation = stateFor(sessionId).repoGeneration;
+    const result = await runGit(sessionId, ['rev-parse', '--verify', '--quiet', `${ref}^{tree}`], { cwd: repo.root });
+    if (result.code !== 0) return undefined;
+    const sha = result.stdout.trim();
+    return sha === '' ? undefined : { sha, generation };
+  };
+
+  /**
    * 解析某一轮已固定的快照，优先使用内存缓存。
    * @returns {Promise<string|undefined>} tree-ish；该轮没有快照时为 undefined。
    */
   const snapshotFor = async (sessionId, turn) => {
     const cached = stateFor(sessionId).snapshots.get(turn);
     if (typeof cached === 'string') return cached;
-    const repo = await repoFor(sessionId);
-    const generation = stateFor(sessionId).repoGeneration;
-    const result = await runGit(sessionId, ['rev-parse', '--verify', '--quiet', `${refFor(sessionId, turn)}^{tree}`], {
-      cwd: repo.root,
-    });
-    if (result.code === 0) {
-      const sha = result.stdout.trim();
-      if (sha !== '') {
-        const state = stateFor(sessionId);
-        if (state.repoGeneration === generation) state.snapshots.set(turn, sha);
-        return sha;
-      }
-    }
-    return undefined;
+    const resolved = await resolveTreeRef(sessionId, refFor(sessionId, turn));
+    if (resolved === undefined) return undefined;
+    const state = stateFor(sessionId);
+    if (state.repoGeneration === resolved.generation) state.snapshots.set(turn, resolved.sha);
+    return resolved.sha;
   };
 
   /**
@@ -342,7 +351,8 @@ export function createSnapshots({ ctx, states, stateFor, withLock, repoFor, name
    *
    * 三类文件在这里被区分开，判据不同是因为**归属的确定性**不同：
    *
-   * - `.one` 与 `.lock`：只在一调用期间存在，调用结束还在就是垃圾。
+   * - `.one` 与 `.lock`：只在一调用期间存在，调用结束还在就是垃圾；用
+   *   `DEAD_INDEX_GRACE_MS` 的宽限，避开"另一个进程此刻正在写它"的几秒。
    * - 会话已经不在持久层里：文件永远等不到它的主人了。删掉不会丢任何
    *   东西 —— 私有索引是草稿纸，下一次快照会重新 `read-tree` 一份。
    *   所以只需要 `DEAD_INDEX_GRACE_MS` 的宽限，而不是一天。
@@ -384,9 +394,9 @@ export function createSnapshots({ ctx, states, stateFor, withLock, repoFor, name
       const suffix = entry.name.slice(INDEX_PREFIX.length);
       const component = suffix.replace(/\.(one|lock)$/, '');
       const absolute = path.join(repo.gitDir, entry.name);
-      // 临时索引与残留锁属于一次调用，不属于任何会话。
+      // 临时索引与残留锁属于一次调用，不属于任何会话；超出宽限即孤儿。
       if (component !== suffix) {
-        if (await agedBy(absolute, ORPHAN_INDEX_AGE_MS)) orphans.push(absolute);
+        if (await agedBy(absolute, DEAD_INDEX_GRACE_MS)) orphans.push(absolute);
         continue;
       }
       if (live !== undefined && !live.has(component)) {
@@ -622,7 +632,6 @@ export function createSnapshots({ ctx, states, stateFor, withLock, repoFor, name
     return { kind: 'success', text: lines.join('\n') };
   };
 
-
   /**
    * 把当前工作区固定成一个反悔点，并顺手把超出窗口的旧反悔点丢掉。
    *
@@ -653,15 +662,9 @@ export function createSnapshots({ ctx, states, stateFor, withLock, repoFor, name
 
   /** 解析某个反悔令牌对应的 tree。 */
   const snapshotForUndo = async (sessionId, token) => {
-    const repo = await repoFor(sessionId);
-    const result = await runGit(sessionId, ['rev-parse', '--verify', '--quiet', `${undoRefFor(sessionId, token)}^{tree}`], {
-      cwd: repo.root,
-    });
-    if (result.code !== 0) return undefined;
-    const sha = result.stdout.trim();
-    return sha === '' ? undefined : sha;
+    const resolved = await resolveTreeRef(sessionId, undoRefFor(sessionId, token));
+    return resolved?.sha;
   };
-
 
   return { ensureSnapshot, snapshotFor, snapshotTurns, refsUnder, sweepOrphanIndexes, sweepStaleIndexes, collectSnapshots, pinUndo, snapshotForUndo };
 }

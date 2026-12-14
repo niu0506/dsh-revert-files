@@ -6,7 +6,7 @@
  */
 import { CONVERSATION_EVENT_TYPE, CONVERSATION_SOURCE_KIND, MAX_HIDDEN_TURNS } from '../shared/contract.js';
 
-import { errorReason, isPositiveTurn, isRecord, refPart } from './util.js';
+import { errorReason, eventAtSeq, isPositiveTurn, isRecord, refPart } from './util.js';
 
 export function createConversation({ ctx, stateFor, snapshotTurns }) {
   // ---------------------------------------------------------------------------
@@ -31,31 +31,6 @@ export function createConversation({ ctx, stateFor, snapshotTurns }) {
       }
     } catch {
       // 日志不可读会使该轮无法解析；由调用方报告。
-    }
-    return undefined;
-  };
-
-  /**
-   * 读取会话日志中的一个事件，不需要异步读取器。
-   * @param {any} session - 实时会话。
-   * @param {number} seq - 该事件在日志中的位置。
-   * @returns {any} 该事件；日志无法读取时为 undefined。
-   */
-  const eventAtSeq = (session, seq) => {
-    try {
-      if (typeof session.eventAt === 'function') return session.eventAt(seq);
-    } catch {
-      // 回落到快照读取器。
-    }
-    try {
-      // 按 seq 匹配：`snapshotEvents()` 目前恰好返回整个日志，
-      // 但它的下标是位置，不是序列号。
-      if (typeof session.snapshotEvents === 'function') {
-        const events = session.snapshotEvents();
-        return Array.isArray(events) ? events.find((candidate) => candidate?.seq === seq) : undefined;
-      }
-    } catch {
-      // 日志不可读时，调用方会报告为没有变化。
     }
     return undefined;
   };
@@ -230,7 +205,6 @@ export function createConversation({ ctx, stateFor, snapshotTurns }) {
         return undefined;
     }
   };
-
 
   return { revertConversation, reportConversation };
 }

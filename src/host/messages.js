@@ -2,8 +2,8 @@
  * 宿主面向用户的固定文案。
  *
  * 与 `util.js` 一样是纯数据、不依赖 `ctx`，所以单独成模块。带参数的
- * 文案（例如 `noSnapshotMessage(turn)`）仍留在 `index.js`，因为要复用
- * 那里的 `describeTurn`。
+ * 文案（例如 `noSnapshotMessage(turn)`）留在 `revert-service.js`，因为要
+ * 复用那里的 `describeTurn`。
  */
 
 /** 工作区不是 Git 仓库时的统一文案。 */

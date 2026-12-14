@@ -104,6 +104,33 @@ export const firstLine = (text) =>
     .find((line) => line !== '') ?? 'no diagnostic';
 
 /**
+ * 从实时会话按 seq 读一条事件，不需要异步读取器。
+ *
+ * 优先用 `session.eventAt(seq)`；缺席或抛错时退回 `session.snapshotEvents()`
+ * 按 seq 查找。对话回滚与变更坐标回读都要问同一个问题，所以答案只有一份。
+ * @param {any} session - 实时会话。
+ * @param {number} seq - 该事件在日志中的位置。
+ * @returns {any} 该事件；日志读不到时为 undefined。
+ */
+export const eventAtSeq = (session, seq) => {
+  try {
+    if (typeof session?.eventAt === 'function') return session.eventAt(seq);
+  } catch {
+    // 回落到快照读取器。
+  }
+  try {
+    // 按 seq 匹配：`snapshotEvents()` 的下标是位置，不是序列号。
+    if (typeof session?.snapshotEvents === 'function') {
+      const events = session.snapshotEvents();
+      return Array.isArray(events) ? events.find((candidate) => candidate?.seq === seq) : undefined;
+    }
+  } catch {
+    // 日志读不到时，调用方按"没有该事件"处理。
+  }
+  return undefined;
+};
+
+/**
  * 会话 id 的一个 ref/文件组件：可读的截断前缀加上
  * 整个 id 的摘要。这个摘要很重要 —— 把非 ref 字符清理掉会
  * 把不同的 id（`a/b` 和 `a_b`）映射到同一个命名空间，这会让两个

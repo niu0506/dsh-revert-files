@@ -23,7 +23,7 @@ export const INDEX_PREFIX = 'dsh-revert-files.index.';
  *   runGit: Function,
  *   forgetFilterCache: (cwd: string|undefined) => void,
  * }} deps - 会话状态读取器、工作目录读取器、git 执行器、filter 缓存清理器。
- * @returns {{discoverRepoAt: Function, discoverRepo: Function, forgetRepoState: Function, repoFor: Function, namespaceOf: Function, refFor: Function, undoRefFor: Function}} 仓库坐标层。
+ * @returns {{discoverRepoAt: Function, forgetRepoState: Function, repoFor: Function, namespaceOf: Function, refFor: Function, undoRefFor: Function}} 仓库坐标层。
  */
 export function createRepo({ stateFor, cwdOf, runGit, forgetFilterCache }) {
   /** 解析出该会话工作目录所在的检出。 */

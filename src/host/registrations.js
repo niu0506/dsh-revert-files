@@ -7,6 +7,7 @@
  */
 import { countArgument, tokenize } from './parse.js';
 import { isPositiveTurn, isRecord } from './util.js';
+import { describeRemoval } from './deletion.js';
 
 const TOOL_NAME = 'revert_files';
 const COMMAND_NAME = 'revert';
@@ -52,8 +53,11 @@ const parseCommandLine = (line) => {
       position += 1;
     } else if (token === '--undo') {
       const parsed = countArgument(value);
-      if (parsed === undefined) {
-        request.error = '--undo 需要一个反悔点令牌。';
+      // 反悔令牌是毫秒时间戳（> 0），`--undo 0` 永远不会命中任何反悔点。
+      // 和 `--turn 0` 一样直接拒绝，别让一个无意义的令牌走到"不存在或
+      // 已被清理"那条更令人困惑的报错上。
+      if (parsed === undefined || parsed === 0) {
+        request.error = '--undo 需要一个大于 0 的反悔点令牌。';
         return request;
       }
       request.undo = parsed;
@@ -239,20 +243,11 @@ export function registerCommands(ctx, { executeRequest, inspectDeletion, describ
           const blocked = inspection.resident && (request.force !== true || !inspection.evictable);
           return { kind: blocked ? 'error' : 'success', text: describeDeletion(inspection, { force: request.force === true }) };
         }
-        const { inspection: removed, evicted, terminals, snapshots } = await removeSession(request.sessionId, {
+        const removal = await removeSession(request.sessionId, {
           force: request.force === true,
           policySession: carrierId,
         });
-        const lines = [`已永久删除会话 ${request.sessionId}。`];
-        if (evicted !== undefined) lines.push('删除前已把这个会话从本次 DSH 运行中卸载。');
-        if (terminals.closed.length > 0) lines.push(`已关闭它的 ${terminals.closed.length} 个 Agent 终端。`);
-        for (const failure of terminals.failures) lines.push(failure);
-        if (removed.directory !== undefined) lines.push(`目录已移除：${removed.directory}`);
-        if (snapshots.removed > 0) {
-          lines.push(`顺带清掉了它在 ${snapshots.repo} 里的 ${snapshots.removed} 条快照 ref 与私有索引。`);
-        } else if (snapshots.failed !== undefined) {
-          lines.push(`它在 ${snapshots.repo} 里的快照没能清掉（${snapshots.failed}），之后可用 /revert --gc 补一次。`);
-        }
+        const lines = describeRemoval(removal);
         return { kind: 'success', text: lines.join('\n') };
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);

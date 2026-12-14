@@ -7,7 +7,7 @@ import path from 'node:path';
 
 import { MAX_LISTED_FILES, MAX_LISTED_TURNS, MAX_SNAPSHOT_TURNS, MAX_UNDO_POINTS } from './limits.js';
 import { NO_SNAPSHOT_MESSAGE, NOT_A_REPOSITORY_MESSAGE, SPARSE_DIRTY_MESSAGE } from './messages.js';
-import { errorCode, errorReason, isPositiveTurn, isRecord } from './util.js';
+import { errorCode, errorReason, eventAtSeq, isPositiveTurn, isRecord } from './util.js';
 
 export function createRevertService({ ctx, stateFor, withLock, policyFor, repoFor, runGit, snapshotFor, snapshotForUndo, snapshotTurns, refreshIndex, changedPaths, renameSourceOf, casualtiesFor, restoreTree, restorePaths, revertConversation, reportConversation, collectSnapshots, sweepStaleIndexes }) {
   // ---------------------------------------------------------------------------
@@ -54,12 +54,7 @@ export function createRevertService({ ctx, stateFor, withLock, policyFor, repoFo
     try {
       const session = ctx.get('sessions')?.get(sessionId);
       if (session === undefined) return undefined;
-      const event =
-        typeof session.eventAt === 'function'
-          ? session.eventAt(seq)
-          : Array.isArray(session.snapshotEvents?.())
-            ? session.snapshotEvents().find((candidate) => candidate?.seq === seq)
-            : undefined;
+      const event = eventAtSeq(session, seq);
       if (!isRecord(event) || event.type !== 'workspace/changes') return undefined;
       const payload = isRecord(event.data) ? event.data : event;
       if (!isPositiveTurn(payload.turn)) return undefined;
@@ -657,7 +652,6 @@ export function createRevertService({ ctx, stateFor, withLock, policyFor, repoFo
       };
     }
   };
-
 
   return { executeRequest };
 }

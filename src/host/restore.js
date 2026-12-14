@@ -2,7 +2,7 @@
  * 恢复引擎：按快照树恢复整个工作区或单个路径，并算出连带删除的忽略文件。
  *
  * 只依赖注入的 ctx / repoFor / runGit / gitOk / pinUndo，不 import index.js。
- * 「预览/报告文案」与「对话回滚」不在这里，仍在 index.js，保持职责单一。
+ * 「预览/报告文案」在 revert-service.js，「对话回滚」在 conversation.js，保持职责单一。
  */
 import { rm, stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -231,7 +231,6 @@ export function createRestore({ ctx, repoFor, runGit, gitOk, pinUndo }) {
     }
     return { reverted, skipped, repo, undo, casualties };
   };
-
 
   return { refreshIndex, changedPaths, renameSourceOf, casualtiesFor, restoreTree, restorePaths };
 }

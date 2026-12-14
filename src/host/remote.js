@@ -23,6 +23,8 @@
  * 删除逻辑本身仍在 `deletion.js`：由宿主入口装配好之后作为插件
  * 配置交给本服务，命令通道与 Remote 通道因此共用同一份实现。
  */
+import { describeRemoval } from './deletion.js';
+
 /** `@Remote` 装饰器存放方法标记的原型属性名（`dsh-typert-protocol` 的常量）。 */
 const REMOTE_METHODS = '@deepseek-ai/dsh-typert-protocol/remote-methods';
 
@@ -144,17 +146,7 @@ export default class RevertFilesRemote extends TypertRemoteService {
   async remove(sessionId, options) {
     try {
       const { inspection, evicted, terminals, snapshots } = await this.removeSession(sessionId, { force: wantsForce(options) });
-      const lines = [`已永久删除会话 ${inspection.sessionId}。`];
-      if (evicted !== undefined) lines.push('删除前已把这个会话从本次 DSH 运行中卸载。');
-      if (terminals.closed.length > 0) lines.push(`已关闭它的 ${terminals.closed.length} 个 Agent 终端。`);
-      for (const failure of terminals.failures) lines.push(failure);
-      if (inspection.directory !== undefined) lines.push(`目录已移除：${inspection.directory}`);
-      if (snapshots.removed > 0) {
-        lines.push(`顺带清掉了它在 ${snapshots.repo} 里的 ${snapshots.removed} 条快照 ref 与私有索引。`);
-      } else if (snapshots.failed !== undefined) {
-        lines.push(`它在 ${snapshots.repo} 里的快照没能清掉（${snapshots.failed}），之后可用 /revert --gc 补一次。`);
-      }
-      return { text: lines.join('\n') };
+      return { text: describeRemoval({ inspection, evicted, terminals, snapshots }).join('\n') };
     } catch (error) {
       throw asRemoteError(error);
     }

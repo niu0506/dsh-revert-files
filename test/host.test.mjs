@@ -13,13 +13,12 @@
  * 插件追加的事件。除文档化的缝隙外，不涉及任何 DSH 服务。
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import { apply } from '../index.js';
-import { errorCode, errorReason } from '../src/host/util.js';
+import { errorCode, errorReason, refPart } from '../src/host/util.js';
 import { check, report } from './harness.mjs';
 
 // ---------------------------------------------------------------------------
@@ -196,40 +195,21 @@ const fakeRegistry = (sessionId, cleanup, labelIt = true) => {
   return { values: () => [{ fibers: [{ _disposables: [effect] }] }] };
 };
 
-/**
- * 插件的会话命名（与 `index.js` 的 `refPart` 同规则）。
- *
- * 多个夹具需要自己算出插件会用的 ref/索引名。直接抄一份实现是错的：
- * 源码还会折叠 `..`、去掉开头的 `.-` 与结尾的 `.`，少了任何一条，
- * 含这类字符的会话 id 就会让测试去找一个不存在的名字 —— 而测试依然
- * 通过，因为它断言的是自己算出来的那个错名字。规则只能有一份。
- * @param {unknown} value - 会话 id。
- * @returns {string} 该 id 的 ref/索引名组件。
- */
-const refPart = (value) => {
-  const id = String(value);
-  const readable = id
-    .replace(/[^A-Za-z0-9._-]/g, '_')
-    .replace(/\.{2,}/g, '_')
-    .replace(/^[.-]+/, '')
-    .slice(0, 24)
-    .replace(/\.+$/, '');
-  const digest = createHash('sha1').update(id).digest('hex').slice(0, 16);
-  return `${readable === '' ? 'session' : readable}-${digest}`;
-};
+// `refPart` 直接复用生产实现（`src/host/util.js`）：命名规则只能有一份。
 
 /**
  * 一个刚 `git init` 好的临时仓库，可选的初始文件已经写完并 `add` 过。
  *
  * 每个夹具都以"空仓库 + 一点初始内容"开头，差别只在种子文件和前缀。
  * 种子内容全为空就不 `add` —— 空仓库的 `git add -A` 什么也不做。
- * @param {{prefix: string, seed?: Record<string, string>}} options -
- *   `mkdtemp` 前缀（让失败信息能指出是哪个夹具）与相对路径到内容的映射。
+ * @param {{prefix: string, seed?: Record<string, string>, initArgs?: string[]}} options -
+ *   `mkdtemp` 前缀（让失败信息能指出是哪个夹具）、相对路径到内容的映射，
+ *   以及追加给 `git init` 的参数（例如 `--object-format=sha256`）。
  * @returns {string} 仓库根目录。
  */
-const seedRepo = ({ prefix, seed = {} }) => {
+const seedRepo = ({ prefix, seed = {}, initArgs = ['-q'] }) => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  git(['init', '-q'], repo);
+  git(['init', ...initArgs], repo);
   for (const [relative, contents] of Object.entries(seed)) {
     const target = path.join(repo, relative);
     fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -332,6 +312,26 @@ const waitForTurnRef = async (repo, turn, warnings = [], timeoutMs = 20_000) => 
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error(`timed out waiting for the turn ${turn} snapshot`);
+};
+
+/**
+ * 造一个"第一轮开始"事件，并等它的快照 ref 落盘。
+ */
+const openFirstTurn = async ({ log, handlers, session, repo, warnings }) => {
+  /** @type {any} */
+  const opened = { type: 'turn/start', seq: 0, time: 0, data: { turn: 1 } };
+  log[0] = opened;
+  handlers.get('session/event')(session, opened);
+  await waitForTurnRef(repo, 1, warnings);
+};
+
+/**
+ * 让被跟踪的文件 `dist` 变成同名目录，里面放被忽略的构建产物。
+ */
+const distBecomesDirectoryWithBuild = (repo) => {
+  fs.rmSync(path.join(repo, 'dist'));
+  fs.mkdirSync(path.join(repo, 'dist'));
+  fs.writeFileSync(path.join(repo, 'dist', 'bundle.js'), 'PRECIOUS-BUILD\n');
 };
 
 /**
@@ -451,11 +451,7 @@ const seamsOnce = async () => {
   const { ctx, handlers, commands, warnings } = makeContext({ sessionId, session });
   apply(ctx);
 
-  /** @type {any} */
-  const opened = { type: 'turn/start', seq: 0, time: 0, data: { turn: 1 } };
-  log[0] = opened;
-  handlers.get('session/event')(session, opened);
-  await waitForTurnRef(repo, 1, warnings);
+  await openFirstTurn({ log, handlers, session, repo, warnings });
 
   // 该轮次随后写入了这个文件：走兜底回退会明显地撤销它。
   fs.writeFileSync(path.join(repo, 'tracked.txt'), 'after\n');
@@ -476,6 +472,9 @@ const seamsOnce = async () => {
   const refusedTurn = await asAgent('--turn abc');
   const fileAfter = fs.readFileSync(path.join(repo, 'tracked.txt'), 'utf8');
   const refusedSeq = await asAgent('--seq 1');
+  // 反悔令牌是毫秒时间戳（> 0）：0 永远命中不了任何反悔点，必须像
+  // `--turn 0` 那样在解析层就拒绝。
+  const refusedUndoZero = await asAgent('--undo 0');
 
   // 另一个会话在这个仓库里留下的快照，或者一个不属于本会话命名空间的
   // ref，都不得出现在本会话的列表里。
@@ -483,7 +482,7 @@ const seamsOnce = async () => {
   const listText = (await asAgent('--list')).text ?? '';
 
   fs.rmSync(repo, { recursive: true, force: true });
-  return { handed, nextCalls, refusedTurn, refusedSeq, fileAfter, listText, warnings };
+  return { handed, nextCalls, refusedTurn, refusedSeq, refusedUndoZero, fileAfter, listText, warnings };
 };
 
 /**
@@ -529,11 +528,7 @@ const coordinateOnce = async () => {
   });
   apply(ctx);
 
-  /** @type {any} */
-  const opened = { type: 'turn/start', seq: 0, time: 0, data: { turn: 1 } };
-  log[0] = opened;
-  handlers.get('session/event')(session, opened);
-  await waitForTurnRef(repo, 1, warnings);
+  await openFirstTurn({ log, handlers, session, repo, warnings });
 
   const file = path.join(workspace, 'a.txt');
   const neighbour = path.join(outside, 'b.txt');
@@ -777,6 +772,11 @@ await harness('the seams harness', seamsOnce, (seams) => {
   check('a bad --turn is refused', seams.refusedTurn?.kind === 'error', JSON.stringify(seams.refusedTurn));
   check('a refused revert changes nothing', seams.fileAfter === 'after\n', JSON.stringify(seams.fileAfter));
   check('--seq without --index is refused', seams.refusedSeq?.kind === 'error', JSON.stringify(seams.refusedSeq));
+  check(
+    '--undo 0 is refused',
+    seams.refusedUndoZero?.kind === 'error' && seams.refusedUndoZero.text.includes('大于 0'),
+    JSON.stringify(seams.refusedUndoZero),
+  );
   check("another session's ref stays out of the list", !seams.listText.includes('第 9 轮'), seams.listText);
   check('the seams harness logged no snapshot warning', seams.warnings.length === 0, JSON.stringify(seams.warnings));
 });
@@ -1018,9 +1018,7 @@ const fileCasualtyOnce = async () => {
   emit({ type: 'turn/start', seq: (seq += 1), time: 0, data: { turn: 1 } });
   await waitForTurnRef(repo, 1, warnings);
   // 该轮把被跟踪的文件 dist 换成目录，里面放被忽略的构建产物。
-  fs.rmSync(path.join(repo, 'dist'));
-  fs.mkdirSync(path.join(repo, 'dist'));
-  fs.writeFileSync(path.join(repo, 'dist', 'bundle.js'), 'PRECIOUS-BUILD\n');
+  distBecomesDirectoryWithBuild(repo);
   emit({ type: 'turn/end', seq: (seq += 1), time: 0, data: { turn: 1, reason: { kind: 'completed' } } });
 
   const plan = await revert(`--seq ${SEQ} --index 0 --plan`);
@@ -1645,11 +1643,7 @@ const sameRepoMoveOnce = async () => {
   const treeOfTurn = () =>
     git(['for-each-ref', '--format=%(objectname)', 'refs/dsh/revert-files'], repo).trim();
 
-  /** @type {any} */
-  const opened = { type: 'turn/start', seq: 0, time: 0, data: { turn: 1 } };
-  log[0] = opened;
-  handlers.get('session/event')(session, opened);
-  await waitForTurnRef(repo, 1, warnings);
+  await openFirstTurn({ log, handlers, session, repo, warnings });
   const refBefore = treeOfTurn();
 
   // 该轮写入了这个文件，随后把工作目录移到同一个仓库的子目录里。
@@ -1783,11 +1777,7 @@ const renameOnce = async () => {
   const asAgent = (rawInput) =>
     commands.find((definition) => definition.name === COMMAND)?.handler({ agent: { id: sessionId }, rawInput });
 
-  /** @type {any} */
-  const opened = { type: 'turn/start', seq: 0, time: 0, data: { turn: 1 } };
-  log[0] = opened;
-  handlers.get('session/event')(session, opened);
-  await waitForTurnRef(repo, 1, warnings);
+  await openFirstTurn({ log, handlers, session, repo, warnings });
 
   // 该轮把文件改名并修改了内容。
   git(['mv', 'alpha_original.ts', 'alpha_renamed.ts'], repo);
@@ -1991,10 +1981,7 @@ const globNameOnce = async () => {
   // 证明"桩什么都没删"，证明不了撤回删对了文件。
   ctx.fs.deleteFile = async (target) => fs.rmSync(target, { force: true });
 
-  const opened = { type: 'turn/start', seq: 0, time: 0, data: { turn: 1 } };
-  log[0] = opened;
-  handlers.get('session/event')(session, opened);
-  await waitForTurnRef(repo, 1, warnings);
+  await openFirstTurn({ log, handlers, session, repo, warnings });
 
   // 快照之后才出现的兄弟：glob 会匹配到它，而它不在快照里 ——
   // 旧的行为会把用户的目标当成"新增"删掉。
@@ -2158,9 +2145,7 @@ const ignoredCasualtyOnce = async () => {
   emit({ type: 'turn/start', seq: (seq += 1), time: 0, data: { turn: 1 } });
   await waitForTurnRef(repo, 1, warnings);
   // 该轮把被跟踪的文件 dist 换成目录，里面放被忽略的构建产物。
-  fs.rmSync(path.join(repo, 'dist'));
-  fs.mkdirSync(path.join(repo, 'dist'));
-  fs.writeFileSync(path.join(repo, 'dist', 'bundle.js'), 'PRECIOUS-BUILD\n');
+  distBecomesDirectoryWithBuild(repo);
   emit({ type: 'turn/end', seq: (seq += 1), time: 0, data: { turn: 1, reason: { kind: 'completed' } } });
 
   const plan = await revert('--turn 1 --plan');
@@ -2590,9 +2575,7 @@ const truncatedCasualtyOnce = async () => {
 
   emit({ type: 'turn/start', seq: (seq += 1), time: 0, data: { turn: 1 } });
   await waitForTurnRef(repo, 1, warnings);
-  fs.rmSync(path.join(repo, 'dist'));
-  fs.mkdirSync(path.join(repo, 'dist'));
-  fs.writeFileSync(path.join(repo, 'dist', 'bundle.js'), 'PRECIOUS-BUILD\n');
+  distBecomesDirectoryWithBuild(repo);
   emit({ type: 'turn/end', seq: (seq += 1), time: 0, data: { turn: 1, reason: { kind: 'completed' } } });
 
   const plan = await revert('--turn 1 --plan');
@@ -3412,6 +3395,126 @@ await harness('the deleted-session-snapshot harness', deleteSnapshotsOnce, (valu
   check('the deleted session private index is gone', value.targetIndexGone === true, value.text);
   check('the report mentions the snapshot cleanup', value.text.includes('快照 ref'), value.text);
   check('the deleted-session-snapshot harness logged no snapshot warning', value.warnings.length === 0, JSON.stringify(value.warnings));
+});
+
+/**
+ * SHA-256 仓库：`GIT_ATTR_SOURCE` 必须指向**本仓库对象格式**的空树。
+ * 写死一个 sha1 常量会让 `git add`/`read-tree -u`/`checkout-index` 以
+ * `fatal: bad --attr-source or GIT_ATTR_SOURCE` 失败，快照与恢复随之整体
+ * 失效（而 `rev-parse` 之类不读属性的命令照常成功，于是只有核心功能坏、
+ * 且没有直接报错）。这里在一个 sha256 仓库上完整跑一遍快照 + 整轮回退。
+ * @returns {Promise<object>} 观察到的行为。
+ */
+const sha256Once = async () => {
+  const sessionId = 'session-sha256';
+  const repo = seedRepo({
+    prefix: 'dsh-revert-sha256-',
+    seed: { 'tracked.txt': 'before\n' },
+    initArgs: ['-q', '--object-format=sha256'],
+  });
+  const { session, log } = fakeSession({ sessionId, cwd: repo, mode: 'throw', message: 'the sha256 harness never appends to the conversation' });
+  const { ctx, handlers, commands, warnings } = makeContext({ sessionId, session });
+  apply(ctx);
+  // 这一轮的快照必须能落盘（sha256 下 `git add` 依赖正确的空树 attr source）。
+  await openFirstTurn({ log, handlers, session, repo, warnings });
+  // 该轮随后创建了这个路径，回退应当把它删掉。
+  fs.writeFileSync(path.join(repo, 'created-by-turn.txt'), 'after\n');
+  const handler = commands.find((definition) => definition.name === COMMAND)?.handler;
+  const outcome = await handler({ agent: { id: sessionId }, rawInput: '--turn 1' });
+  const leftover = fs.existsSync(path.join(repo, 'created-by-turn.txt'));
+  const objectFormat = git(['rev-parse', '--show-object-format'], repo).trim();
+  fs.rmSync(repo, { recursive: true, force: true });
+  return { outcome, leftover, objectFormat, warnings };
+};
+
+await harness('the sha256 harness', sha256Once, (value) => {
+  check('the repository really uses sha256 objects', value.objectFormat === 'sha256', value.objectFormat);
+  check('a sha256 repository takes snapshots and reverts', value.outcome?.kind === 'success', JSON.stringify(value.outcome));
+  check('the sha256 revert removes the file the turn created', value.leftover === false, String(value.leftover));
+  check('the sha256 harness logged no snapshot warning', value.warnings.length === 0, JSON.stringify(value.warnings));
+});
+
+/**
+ * 投影缓存必须能在**不猜磁盘布局**的前提下删掉：真实宿主用
+ * `storageDomain` 打开 `session_projcache` 域、一张 `sessions` 表，删除会话
+ * 应当对该表调用 `delete(id)`（后端自己决定文档落在哪、怎么删），而不是去
+ * 读后端私有的 `.root` 再拼 `<root>/session_projcache/sessions/<id>.json`。
+ *
+ * 夹具故意让 `storage.backend` 报出**读不到 root** 的后端（names 非空、
+ * `get` 无 `root`）—— 旧逻辑会因此拒绝删除；只要有 storageDomain，就应当
+ * 照常删除并调用域的删除。
+ * @returns {Promise<object>} 观察到的行为。
+ */
+const projectionCacheDomainOnce = async () => {
+  const carrier = 'session-domain-carrier';
+  const target = 'session-domain-target';
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-revert-domain-'));
+  const dir = path.join(home, 'sessions', '--work--', target);
+  fs.mkdirSync(dir, { recursive: true });
+  const log = path.join(dir, 'session.v4.jsonl.zstd');
+  fs.writeFileSync(log, 'log');
+  const calls = [];
+  const services = {
+    sessionPersistence: {
+      root: path.join(home, 'sessions'),
+      stat: async (id) =>
+        id === target
+          ? { header: { id, cwd: home }, sizeBytes: 3, location: { kind: 'jsonl', path: log } }
+          : undefined,
+    },
+    workspaceRegistry: { unarchiveSession: async () => {}, unpinSession: async () => {}, resolveByPath: async () => undefined },
+    // 读不出 root 的后端：新逻辑用 storageDomain，不该再碰它。
+    storage: { backend: { names: () => ['json'], get: () => ({}) } },
+    storageDomain: {
+      get: (name) =>
+        name === 'session_projcache'
+          ? {
+              table: (table) =>
+                table === 'sessions'
+                  ? {
+                      get: (id) => (id === target ? { identity: {}, rows: {} } : undefined),
+                      delete: async (id) => {
+                        calls.push(id);
+                        return true;
+                      },
+                    }
+                  : undefined,
+            }
+          : undefined,
+    },
+  };
+  const { ctx, commands, warnings } = makeContext({ sessionId: carrier, session: {}, services });
+  apply(ctx);
+  const handler = commands.find((definition) => definition.name === DELETE_COMMAND)?.handler;
+  const plan = await handler({ agent: { id: carrier }, rawInput: `--id ${target} --plan` });
+  const outcome = await handler({ agent: { id: carrier }, rawInput: `--id ${target}` });
+  const result = {
+    planKind: plan?.kind,
+    planText: String(plan?.text ?? ''),
+    kind: outcome?.kind,
+    text: String(outcome?.text ?? ''),
+    deletedCalls: calls,
+    dirGone: !fs.existsSync(dir),
+    warnings,
+  };
+  fs.rmSync(home, { recursive: true, force: true });
+  return result;
+};
+
+await harness('the projection-cache domain harness', projectionCacheDomainOnce, (value) => {
+  check(
+    'a domain-backed cache makes an unreadable backend root deletable',
+    value.planKind === 'success',
+    JSON.stringify({ planKind: value.planKind, planText: value.planText }),
+  );
+  check('the deletion succeeds through the domain', value.kind === 'success', value.text);
+  check(
+    'the projection cache record is deleted through the domain',
+    value.deletedCalls.length === 1 && value.deletedCalls[0] === 'session-domain-target',
+    JSON.stringify(value.deletedCalls),
+  );
+  check('the session directory is still removed', value.dirGone === true, value.text);
+  check('the projection-cache domain harness logged no snapshot warning', value.warnings.length === 0, JSON.stringify(value.warnings));
 });
 
 report();

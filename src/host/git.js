@@ -93,17 +93,16 @@ const GIT_ENV = {
   ),
   GIT_TERMINAL_PROMPT: '0',
   GIT_NO_LAZY_FETCH: '1',
-  // 属性来自一棵空树 —— 谁也没有属性 —— 于是 `.gitattributes`、
-  // `.git/info/attributes` 与 `core.attributesFile` 里挂的 `filter.*`
-  // 一个都不会被认领，`read-tree -u` / `checkout-index` 也就不再执行
-  // 它们。Git 容忍这个对象不存在（sha1 对象格式下它是那个固定值；
-  // sha256 仓库里同样被容忍），所以不需要先生成它。它同时关掉真实用户
-  // 所依赖的 `filter=lfs`：那种仓库本来就不在本插件的保证范围内
-  // （见 README），而"任意命令执行"不是可接受的代价。
-  GIT_ATTR_SOURCE: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
   // 环境固定为 C，路径与诊断的字节形状才可预测。
   LC_ALL: 'C',
 };
+
+// 注意：`GIT_ATTR_SOURCE` 不在这张表里。它要指向一棵空树，而空树的对象
+// id 取决于仓库的对象格式（sha1 与 sha256 不同），所以它在运行时按仓库
+// 算出来，再逐次注入（见 `attrSourceFor`）。写死一个 sha1 常量会让
+// sha256 仓库的 `add`/`read-tree -u`/`checkout-index` 直接以
+// `fatal: bad --attr-source or GIT_ATTR_SOURCE` 失败。继承来的那一份仍由
+// 上面的名单清掉，随后注入的是我们自己算出的值。
 
 /** 单次 Git 调用保留的最大 stdout/stderr。 */
 const MAX_OUTPUT_BYTES = 8 << 20;
@@ -129,6 +128,14 @@ export function createGit({ ctx, policyFor }) {
    * @type {Map<string, Promise<string[]>>}
    */
   const filterCache = new Map();
+
+  /**
+   * 每个工作目录所在仓库的空树对象 id，按工作目录缓存。理由与
+   * `filterCache` 相同：`runGit` 要用它，而算它本身也要走 `runGit`，
+   * 用 cwd 做键就没有环。
+   * @type {Map<string, Promise<string|undefined>>}
+   */
+  const attrSourceCache = new Map();
 
   /**
    * 只解析 `git` 一次：该接缝会扫描 PATH 并 stat 每个候选，对于
@@ -216,9 +223,9 @@ export function createGit({ ctx, policyFor }) {
    * 受会话沙箱策略的限制。
    *
    * 每条命令都比其他一切多带两样东西：中和 filter 的 `-c` 覆盖，和
-   * 指向空树的 `GIT_ATTR_SOURCE`。两者合起来才能让仓库本地那份
-   * `filter.*` 既不被执行、也不因为被中和而让 Git 报
-   * `smudge filter failed`。
+   * 指向空树的 `GIT_ATTR_SOURCE`（按本仓库对象格式算出，见
+   * `attrSourceFor`）。两者合起来才能让仓库本地那份 `filter.*` 既不被
+   * 执行、也不因为被中和而让 Git 报 `smudge filter failed`。
    * @param {string} sessionId - 所属会话，用于沙箱策略。
    * @param {string[]} args - 共享前缀之后的参数。
    * @param {{cwd?: string, env?: Record<string, string|undefined>, stdin?: string, raw?: boolean}} [options] -
@@ -249,10 +256,20 @@ export function createGit({ ctx, policyFor }) {
         const confined = await sandbox.confine(command, policy, controller.signal);
         if (Array.isArray(confined?.argv)) argv = confined.argv;
       }
+      // 空树 id 取决于仓库的对象格式：每次真实命令都按当下的工作目录
+      // 取一份（原始查询、以及调用方已显式给出 `GIT_ATTR_SOURCE` 时跳过）。
+      const attrSource =
+        options.raw === true || options.env?.GIT_ATTR_SOURCE !== undefined
+          ? undefined
+          : await attrSourceFor(sessionId, options.cwd);
       const child = subprocess.spawn({
         argv,
         cwd: options.cwd,
-        env: { ...GIT_ENV, ...(options.env ?? {}) },
+        env: {
+          ...GIT_ENV,
+          ...(attrSource === undefined ? {} : { GIT_ATTR_SOURCE: attrSource }),
+          ...(options.env ?? {}),
+        },
         signal: controller.signal,
         graceMs: 5_000,
         stdio: {
@@ -293,6 +310,39 @@ export function createGit({ ctx, policyFor }) {
     } finally {
       clearTimeout(timer);
     }
+  };
+
+  /**
+   * 一个仓库的空树对象 id —— 也就是本插件用来"中和属性来源"的
+   * `GIT_ATTR_SOURCE`。
+   *
+   * 空树 id 取决于仓库的对象格式（sha1 是 40 位十六进制，sha256 是 64 位），
+   * 所以它在运行时按仓库算，而不是写死一个 sha1 常量：写死会让 sha256
+   * 仓库的 `add`/`read-tree -u`/`checkout-index` 以
+   * `fatal: bad --attr-source or GIT_ATTR_SOURCE` 失败，快照与恢复随之
+   * 整体失效（而 `rev-parse`/`for-each-ref` 又不读属性，于是只有核心功能
+   * 坏、且没有直接报错）。
+   *
+   * `git mktree` 读空 stdin 就产出当前仓库对象格式的空树；它不读属性，
+   * 因此能在没有 `GIT_ATTR_SOURCE` 的原始调用里跑（`raw: true`），不会与
+   * 调用方形成环。结果按工作目录缓存，同一仓库只问一次。
+   * @param {string} sessionId - 所属会话（决定沙箱策略）。
+   * @param {string|undefined} cwd - 这次调用的工作目录。
+   * @returns {Promise<string|undefined>} 空树对象 id；无法解析（非仓库等）时 undefined。
+   */
+  const attrSourceFor = (sessionId, cwd) => {
+    if (typeof cwd !== 'string' || cwd === '') return Promise.resolve(undefined);
+    const cached = attrSourceCache.get(cwd);
+    if (cached !== undefined) return cached;
+    const pending = runGit(sessionId, ['mktree'], { cwd, raw: true, stdin: '' })
+      .then((result) => {
+        const sha = result.code === 0 ? result.stdout.trim() : '';
+        // 40（sha1）或 64（sha256）位小写十六进制。
+        return /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(sha) ? sha : undefined;
+      })
+      .catch(() => undefined);
+    attrSourceCache.set(cwd, pending);
+    return pending;
   };
 
   /**
@@ -368,13 +418,16 @@ export function createGit({ ctx, policyFor }) {
   };
 
   /**
-   * 丢弃某个工作目录的 filter 清单缓存。工作目录改变时由上层调用：
-   * 那份清单讲的是另一个仓库的配置。
+   * 丢弃某个工作目录的 Git 派生缓存（filter 清单与空树 id）。工作目录
+   * 改变时由上层调用：那份清单讲的是另一个仓库的配置，空树 id 讲的是
+   * 另一个仓库的对象格式。
    * @param {string|undefined} cwd - 工作目录。
    * @returns {void}
    */
   const forgetFilterCache = (cwd) => {
-    if (typeof cwd === 'string' && cwd !== '') filterCache.delete(cwd);
+    if (typeof cwd !== 'string' || cwd === '') return;
+    filterCache.delete(cwd);
+    attrSourceCache.delete(cwd);
   };
 
   return { runGit, gitOk, forgetFilterCache };

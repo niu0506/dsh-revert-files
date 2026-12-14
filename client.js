@@ -443,17 +443,16 @@ window.__ModuleLoader__.load({
      * 时执行的却是另一轮。
      * @param {string} left - 宿主记录下来的参数。
      * @param {string} right - 客户端自己发出的参数。
-     * @param {string} name - 命令名；两边开头带着它时都去掉。
      * @returns {boolean} 两者等价时为 true。
      */
-    function sameArguments(left, right, name = COMMAND_NAME) {
+    function sameArguments(left, right) {
       if (typeof left !== 'string' || typeof right !== 'string') return false;
       const tokens = (value) => value.trim().split(/\s+/).filter((token) => token !== '');
       // 宿主记下的参数有可能带着命令名（`revert --turn 4`），也有可能
       // 不带（`--turn 4`）；两种形状都要能对上。
       const strip = (list) => {
         if (list.length === 0) return list;
-        return list[0] === name || list[0] === `/${name}` ? list.slice(1) : list;
+        return list[0] === COMMAND_NAME || list[0] === `/${COMMAND_NAME}` ? list.slice(1) : list;
       };
       const first = strip(tokens(left));
       const second = strip(tokens(right));
@@ -469,20 +468,19 @@ window.__ModuleLoader__.load({
      * @param events - 已加载日志窗口中的每个事件。
      * @param afterSeq - 忽略位于该位置及之前的行。
      * @param plan - `--plan` 运行为 true，执行运行为 false。
-     * @param name - 要读取其行的宿主命令。
      * @param expectedArgs - 客户端自己发出的参数串；给出时只认这一条运行。
      * @returns `{kind, text}`；宿主尚未作答时为 undefined。
      */
-    function commandOutcome(events, afterSeq, plan, name = COMMAND_NAME, expectedArgs = undefined) {
+    function commandOutcome(events, afterSeq, plan, expectedArgs = undefined) {
       const tracked = new Set();
       let outcome;
       for (const event of events) {
         if (!Number.isSafeInteger(event.seq) || event.seq <= afterSeq) continue;
         const data = isRecord(event.data) ? event.data : undefined;
         if (event.type === 'command/run') {
-          if (data?.name !== name) continue;
+          if (data?.name !== COMMAND_NAME) continue;
           if (typeof data.args !== 'string' || data.args.includes('--plan') !== plan) continue;
-          if (expectedArgs !== undefined && !sameArguments(data.args, expectedArgs, name)) continue;
+          if (expectedArgs !== undefined && !sameArguments(data.args, expectedArgs)) continue;
           if (typeof data.commandId === 'string') tracked.add(data.commandId);
         } else if (event.type === 'command/done' && typeof data?.commandId === 'string' && tracked.has(data.commandId)) {
           outcome = {
@@ -495,7 +493,7 @@ window.__ModuleLoader__.load({
     }
 
     /** 等待某条宿主命令运行的某一类别到达会话日志。 */
-    function waitForCommand(owner, afterSeq, plan, timeoutMs, name = COMMAND_NAME, expectedArgs = undefined) {
+    function waitForCommand(owner, afterSeq, plan, timeoutMs, expectedArgs = undefined) {
       return new Promise((resolve) => {
         const source = journalOf(owner);
         if (typeof source?.subscribe !== 'function') {
@@ -516,7 +514,7 @@ window.__ModuleLoader__.load({
           resolve(value);
         };
         const scan = () => {
-          const outcome = commandOutcome(journalEvents(owner), afterSeq, plan, name, expectedArgs);
+          const outcome = commandOutcome(journalEvents(owner), afterSeq, plan, expectedArgs);
           if (outcome !== undefined) finish(outcome);
         };
         unsubscribe = source.subscribe(scan);
@@ -557,7 +555,6 @@ window.__ModuleLoader__.load({
      * 询问宿主某条命令会改变什么，而不改变任何东西。
      * @param sessionId - 所属会话。
      * @param line - `--plan` 命令行。
-     * @param name - 该行所驱动的宿主命令。
      * @returns `{kind, text}` 报告：
      *   - `success`：宿主回报了计划，`text` 是它的原文；
      *   - `error`：宿主拒绝了这个计划，`text` 是它的理由；
@@ -565,13 +562,13 @@ window.__ModuleLoader__.load({
      *   - `unreachable`：没有会话能承载这条命令；
      *   - `no-report`：宿主认领了命令，却没有在期限内回报。
      */
-    async function requestPlan(sessionId, line, name = COMMAND_NAME) {
+    async function requestPlan(sessionId, line) {
       const outcome = await withSession(sessionId, async (session) => {
         if (typeof session?.command !== 'function') return { kind: 'unreachable' };
         const after = lastSeqOf(session);
         // 等待在该行发出之前就已布好，所以立即作答的宿主
         // 也不会被错过。
-        const waiting = waitForCommand(session, after, true, PLAN_TIMEOUT_MS, name, argumentsOf(line));
+        const waiting = waitForCommand(session, after, true, PLAN_TIMEOUT_MS, argumentsOf(line));
         const admission = await session.command(line).catch(() => undefined);
         // 准入判定先行，并立即作答：为一条没有处理者认领的行把日志窗口
         // 等完，只会掩盖真正的原因。
@@ -633,17 +630,16 @@ window.__ModuleLoader__.load({
      * 会话里的 `command/done` 行。
      * @param sessionId - 所属会话。
      * @param line - 要执行的命令行。
-     * @param name - 该行所驱动的宿主命令。
      * @param unavailableText - 没有处理者认领该行时的文案。
      * @returns `{status: 'done'|'submitted'|'failed'|'unavailable', text}`，
      *   其中 `text` 是宿主报告；`unavailable` 表示没有处理者认领该行，
      *   `submitted` 表示宿主接受了该行但还没回报结果。
      */
-    async function runCommand(sessionId, line, name = COMMAND_NAME, unavailableText = undefined) {
+    async function runCommand(sessionId, line, unavailableText = undefined) {
       const outcome = await withSession(sessionId, async (session) => {
         if (typeof session?.command !== 'function') return undefined;
         const after = lastSeqOf(session);
-        const waiting = waitForCommand(session, after, false, EXECUTE_TIMEOUT_MS, name, argumentsOf(line));
+        const waiting = waitForCommand(session, after, false, EXECUTE_TIMEOUT_MS, argumentsOf(line));
         const admission = await session.command(line).catch(() => undefined);
         // 没有处理者认领的行会立即得到答复；只有被认领的行
         // 才值得把日志窗口等完。
@@ -843,7 +839,7 @@ window.__ModuleLoader__.load({
         setPlan(undefined);
         setRefused(false);
         setState('busy');
-        runCommand(sessionId, line, COMMAND_NAME, refusalText({ kind: 'unavailable' })).then((outcome) =>
+        runCommand(sessionId, line, refusalText({ kind: 'unavailable' })).then((outcome) =>
           settle(
             outcome.status === 'done' ? 'done' : outcome.status === 'submitted' ? 'submitted' : 'failed',
             outcome.text,
@@ -887,17 +883,17 @@ window.__ModuleLoader__.load({
     /**
      * 读取这一行所属轮次的聊天快照。
      *
-     * `useChat` 是座位契约的标准 props，所以它在整个生命周期里都在。
-     * 这个 hook 始终被调用 —— 条件式调用会违反 React 的 hook 数量
-     * 规则：一旦这个 props 在两次渲染之间出现或消失，React 就会抛出
-     * "渲染的 hook 数量变少了"。
-     * @param {any} useChat - 座位提供的聊天快照读取器。
+     * `useChat` 是会话作用域座位的标准 props（`SessionStandardProps`），
+     * 在整个生命周期里都在，所以按它本来的身份直接调用即可。这里**不留**
+     * "缺失时退回"的条件分支：`useChat` 内部会调用 React 的订阅 hook，
+     * 条件式调用会让 hook 数量随该 props 的出现/消失而变化，React 会抛
+     * "渲染的 hook 数量变少了"。按契约它不会缺席，缺席就是契约被改坏了，
+     * 应当大声失败而不是静默降级。
+     * @param {any} useChat - 座位注入的聊天快照读取器（一个 hook）。
      * @param {(snapshot: any) => number|undefined} select - 选择器。
      * @returns {number|undefined} 轮次号；读不到时为 undefined。
      */
     function useTurnNumber(useChat, select) {
-      const [fallback] = React.useState(undefined);
-      if (typeof useChat !== 'function') return fallback;
       return useChat(select);
     }
 
@@ -1053,27 +1049,6 @@ window.__ModuleLoader__.load({
           onConfirm: confirm,
         }),
       );
-    }
-
-    /**
-     * 会话列表的当前快照，解出两个调用方真正要用的部分。
-     *
-     * 列表读取在两个调用点各出现一次，而每次都得同时防住三件事：
-     * 服务缺席（插件在别的主机里被加载）、`getSnapshot` 抛错、
-     * 以及快照没带那两栏。把这三道防护收在一处，调用方就只剩读数据。
-     * @returns {{ids: any[], rows: Record<string, unknown>}} 行 id 与按 id 索引的行。
-     */
-    function sessionList() {
-      let snapshot;
-      try {
-        snapshot = sessions?.list?.getSnapshot?.();
-      } catch {
-        snapshot = undefined;
-      }
-      return {
-        ids: Array.isArray(snapshot?.ids) ? snapshot.ids : [],
-        rows: isRecord(snapshot?.byId) ? snapshot.byId : {},
-      };
     }
 
     /** 唯一一个等待用户确认的删除请求（如果有）。 */
