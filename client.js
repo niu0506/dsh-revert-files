@@ -80,11 +80,7 @@ window.__ModuleLoader__.load({
       'delete.deleting': '正在删除…',
       'delete.forcing': '正在卸载并删除…',
       'delete.failed': '删除失败',
-      'delete.noCarrier': '删除需要另一个会话来承载这条命令，请先打开任意一个其它会话。',
-      'delete.noHost': '宿主接受了删除命令，但没有回报检查结果（可能正忙）。',
       'delete.unavailable': '宿主还没有装配删除命令 —— 宿主半边的改动要重启 DSH 才生效。',
-      'delete.selfOnly': '侧边栏里只有这一个会话。删除必须由另一个会话承载命令，请先打开任意一个其它会话再试。',
-      'delete.refusedByCarrier': '承载会话没有接受这条删除命令（它可能还没有可用的 Agent），请先在侧边栏打开任意一个已有对话的会话再试。',
       'delete.badId': '这个会话的 ID 无法安全地传给宿主命令，拒绝删除。',
     };
 
@@ -121,11 +117,7 @@ window.__ModuleLoader__.load({
       'delete.deleting': 'Deleting…',
       'delete.forcing': 'Unloading and deleting…',
       'delete.failed': 'Delete failed',
-      'delete.noCarrier': 'Deleting needs another session to carry the command. Open any other session first.',
-      'delete.noHost': 'The host accepted the delete command but never reported the check result (it may be busy).',
       'delete.unavailable': 'The host has not loaded the delete command yet — restart DSH to pick up host-side changes.',
-      'delete.selfOnly': 'This is the only session in the sidebar. Deleting must be carried by another session — open any other session first.',
-      'delete.refusedByCarrier': 'The carrying session did not accept the delete command (it may not have a usable agent yet). Open any session that already has a conversation and try again.',
       'delete.badId': 'This session id cannot be passed to the host command safely; refusing to delete it.',
     };
 
@@ -1084,69 +1076,63 @@ window.__ModuleLoader__.load({
       };
     }
 
-    /**
-     * 此刻能够承载一条删除命令的会话。目标自身绝不是
-     * 候选者：会话不能删除自己，而在这里打开它反而会
-     * 把它实体化 —— 那正是宿主拒绝移除的状态。
-     * 宿主已发布其 Agent 的行会被优先选择，因为临时的
-     * 空白会话没有可运行该命令的 Agent。
-     *
-     * 两类行**绝不能**当承载者，否则命令会被宿主原样拒绝，
-     * 用户看到的是"没能送进承载会话"：
-     * - `origin: 'subagent'` 的行由子 Agent 路由独占，宿主的
-     *   `resolveAgent` 对它直接回 `session/agent-busy`，命令
-     *   根本到不了处理者；
-     * - `blank: true` 的行是还没发过消息的新会话占位，它没有
-     *   可运行命令的 Agent，`session.command` 只会得到未认领。
-     * @param targetId - 即将被移除的会话。
-     * @returns 承载会话的 id；没有任何可达会话时为 undefined。
-     */
-    function carrierFor(targetId) {
-      const { ids, rows } = sessionList();
-      /** 这一行究竟能不能承载命令：子 Agent 行与空白新会话行都不行。 */
-      const usable = (id) => {
-        const row = isRecord(rows[id]) ? rows[id] : {};
-        if (row.origin === 'subagent') return false;
-        if (row.blank === true) return false;
-        return true;
-      };
-      const candidates = ids.filter((id) => typeof id === 'string' && id !== targetId && usable(id));
-      // 主视图所展示的那一行是最可靠的承载者：它持有活跃的 Agent，
-      // 因此无需为了发送该命令而打开新会话。
-      const rank = (id) => {
-        const row = isRecord(rows[id]) ? rows[id] : {};
-        const main = (row.retainedBy?.mainView ?? 0) > 0 ? 2 : 0;
-        // 列表快照不携带 Agent 可用性字段 —— 那是管理器状态 ——
-        // 所以这里唯一已发布的偏好是保留状态；其余情况由下面的
-        // 借来绑定探针覆盖。
-        return main;
-      };
-      const ranked = candidates.map((id) => ({ id, rank: rank(id) })).sort((left, right) => right.rank - left.rank);
-      if (ranked.length > 0 && ranked[0].rank > 0) return ranked[0].id;
-      for (const id of candidates) {
-        try {
-          if (typeof sessions?.binding?.(id)?.session?.command === 'function') return id;
-        } catch {
-          // 没有借来绑定的行只是不算优先的承载者。
-        }
-      }
-      // 没有任何已发布的行能当承载者时，宁可不给承载者（卡片会说
-      // "请先打开任意一个其它会话"），也不要把命令发给一个必然被拒的会话。
-      return candidates[0];
-    }
-
-    /**
-     * 列表里除了目标之外是否还有行 —— 哪怕那些行不能承载命令。
-     * 用来区分"只有这一个会话"和"有别的会话但没有一个能用"。
-     * @param targetId - 即将被移除的会话。
-     * @returns 还有其它行时为 true。
-     */
-    function hasOtherRows(targetId) {
-      return sessionList().ids.some((id) => typeof id === 'string' && id !== targetId);
-    }
-
     /** 唯一一个等待用户确认的删除请求（如果有）。 */
     let deleteRequest = null;
+
+    /**
+     * 直接调用宿主的 Remote 方法，不经过任何会话。
+     *
+     * 删除会话此前借一个会话承载 `/delete-session` 命令，于是侧栏里只剩
+     * 一个会话时它删不了自己。宿主把同一套删除逻辑暴露成了
+     * `revertFiles/inspect` 与 `revertFiles/remove` 两个 Remote 方法，浏览器
+     * 以 `owner` 身份通过连接的 `/api` 通道调用它们 —— 命令、承载会话、
+     * 承载会话的 Agent 都不再需要。
+     * @param {string} endpoint - `revertFiles/` 下的方法名。
+     * @param {Record<string, unknown>} args - 按名传递的参数。
+     * @returns {Promise<{ok: boolean, value?: any, error?: string}>} 宿主的答复。
+     */
+    async function remoteCall(endpoint, args) {
+      const rpc = connection?.rpc;
+      if (typeof rpc?.call !== 'function') return { ok: false, error: 'unavailable' };
+      try {
+        const result = await rpc.call('/api', endpoint, { args });
+        if (result?.ok !== true) {
+          return { ok: false, error: result?.error?.message ?? 'failed' };
+        }
+        return { ok: true, value: result.value };
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+    }
+
+    /**
+     * 向宿主索取一个会话的删除检查。卡片正文就是宿主的报告，
+     * 所以一个删不了的会话会在用户做出任何承诺之前说明原因。
+     * @param {string} targetId - 要检查的会话。
+     * @param {boolean} force - 按"强制删除会做什么"来措辞。
+     * @returns {Promise<{kind: 'report', text: string, refused: boolean}|{kind: 'unavailable'}>} 检查结果。
+     */
+    async function remotePlan(targetId, force = false) {
+      const outcome = await remoteCall('revertFiles/inspect', { sessionId: targetId, options: { force } });
+      if (outcome.ok) return { kind: 'report', text: outcome.value?.text ?? '', refused: outcome.value?.refused === true };
+      // 宿主的业务拒绝（布局不符、目录不在根内……）也走这条通道：
+      // 它们的文案来自宿主，照原样交给卡片。
+      if (outcome.error === 'unavailable') return { kind: 'unavailable' };
+      return { kind: 'report', text: outcome.error, refused: true };
+    }
+
+    /**
+     * 执行一次删除。
+     * @param {string} targetId - 要删除的会话。
+     * @param {boolean} force - 是否先卸载仍驻留的会话。
+     * @returns {Promise<{status: 'done'|'failed'|'unavailable', text?: string}>} 删除结果。
+     */
+    async function remoteRemove(targetId, force) {
+      const outcome = await remoteCall('revertFiles/remove', { sessionId: targetId, options: { force } });
+      if (outcome.ok) return { status: 'done', text: outcome.value?.text };
+      if (outcome.error === 'unavailable') return { status: 'unavailable' };
+      return { status: 'failed', text: outcome.error };
+    }
     /** 正在监听待处理删除的组件。 */
     const deleteSubscribers = new Set();
     /** 待处理的删除，作为供覆盖层组件订阅的值。 */
@@ -1223,32 +1209,10 @@ window.__ModuleLoader__.load({
         setBody(undefined);
         setFailure(undefined);
         setForce(false);
-        const carrier = carrierFor(target);
-        if (carrier === undefined) {
-          // 没有任何可用行时，最可能是侧边栏只有这一个会话；把原因说清楚，
-          // 而不是让用户去猜"打开一个已有对话"指的是哪一个。
-          setFailure(translate(hasOtherRows(target) ? 'delete.noCarrier' : 'delete.selfOnly'));
-          setPhase('failed');
-          return undefined;
-        }
         /** 一条得不到检查结果的途径，各自点明原因。 */
         const explain = (report) => {
-          if (report === undefined || report.kind === 'no-report') {
-            // 宿主认领了命令却没有回报：与"没有处理者"不同，
-            // 重试一次通常就够了。
-            setFailure(translate('delete.noHost'));
-            setPhase('failed');
-            return true;
-          }
           if (report.kind === 'unavailable') {
             setFailure(translate('delete.unavailable'));
-            setPhase('failed');
-            return true;
-          }
-          if (report.kind === 'unreachable') {
-            // 承载会话存在，但宿主没让命令到达处理者：多半是那个会话
-            // 还没有可用的 Agent（刚创建、从未发过消息）。
-            setFailure(translate('delete.refusedByCarrier'));
             setPhase('failed');
             return true;
           }
@@ -1257,32 +1221,25 @@ window.__ModuleLoader__.load({
         const show = (report, forced) => {
           const title = typeof deleteRequest?.displayTitle === 'string' ? deleteRequest.displayTitle : '';
           setBody(`${title === '' ? '' : `会话标题：${title}\n`}${report.text ?? ''}`);
-          // 被拒绝的检查会报告 `error`；此时卡片只提供关闭。
+          // 被拒绝的检查只提供关闭。
           setForce(forced);
-          setPhase(report.kind === 'error' ? 'refused' : 'confirm');
+          setPhase(report.refused ? 'refused' : 'confirm');
         };
-        requestPlan(carrier, `/${DELETE_COMMAND_NAME} --id ${target} --plan`, DELETE_COMMAND_NAME).then(
+        remotePlan(target).then(
           (report) => {
             if (!live) return;
             if (explain(report)) return;
-            // 任何被拒绝的预览都再问一次"强制删除会做什么"：
-            // 会话仍驻留时这次会成功，确认控件随之变成"强制删除"；
-            // 其它原因（布局不符、目录不在根内）照样被拒绝，
-            // 而卡片展示的仍是宿主给出的那条原因。
-            if (report.kind !== 'error') {
+            if (!report.refused) {
               show(report, false);
               return;
             }
-            requestPlan(
-              carrier,
-              `/${DELETE_COMMAND_NAME} --id ${target} --plan --force`,
-              DELETE_COMMAND_NAME,
-            ).then((forced) => {
+            // 任何被拒绝的预览都再问一次"强制删除会做什么"：会话仍驻留时
+            // 这次会成功，确认控件随之变成"强制删除"；其它原因（布局不符、
+            // 目录不在根内）照样被拒绝，卡片展示的仍是宿主给出的那条原因。
+            remotePlan(target, true).then((forced) => {
               if (!live) return;
               if (explain(forced)) return;
-              // 强制预览也被拒绝时，真正的原因是普通预览给出的那条
-              // （布局不符、目录不在根内……），卡片照旧只留「关闭」。
-              show(forced.kind === 'error' ? report : forced, forced.kind !== 'error');
+              show(forced.refused ? report : forced, !forced.refused);
             });
           },
           () => {
@@ -1299,15 +1256,8 @@ window.__ModuleLoader__.load({
       const confirm = React.useCallback(() => {
         const target = safeSessionId(sessionId);
         if (target === undefined) return;
-        const carrier = carrierFor(target);
-        if (carrier === undefined) {
-          setFailure(translate('delete.noCarrier'));
-          setPhase('failed');
-          return;
-        }
         setPhase('deleting');
-        const line = `/${DELETE_COMMAND_NAME} --id ${target}${force ? ' --force' : ''}`;
-        runCommand(carrier, line, DELETE_COMMAND_NAME).then((outcome) => {
+        remoteRemove(target, force).then((outcome) => {
           if (outcome.status === 'done') {
             settleDeletion();
             resyncSessions();
@@ -1349,9 +1299,11 @@ window.__ModuleLoader__.load({
     }
 
     let sessions;
+    /** 宿主连接：删除会话通过它的 `/api` 通道直接调用宿主。 */
+    let connection;
 
     return {
-      inject: ['slots', 'locale', 'sessions', 'contextMenus'],
+      inject: ['slots', 'locale', 'sessions', 'contextMenus', 'connection'],
       /**
        * 注册字典、用户消息撤回控件、审查标签页的
        * 单文件控件、会话行的删除入口，以及删除命令
@@ -1360,6 +1312,7 @@ window.__ModuleLoader__.load({
        */
       apply(ctx) {
         sessions = ctx.sessions;
+        connection = ctx.connection;
         const t = ctx.locale.bind(NS);
         installStyles();
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'revert-files: dictionaries');

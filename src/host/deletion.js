@@ -118,6 +118,14 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
         report.failures.push(`停掉工作失败：${error instanceof Error ? error.message : String(error)}`);
       }
     }
+    // 该会话的终端：每个终端的 shell 都是一个活的 PTY 进程，归
+    // terminalController 的 owner 记录所有，而 owner 的清理 effect
+    // 挂在 `agent.ctx` 上 —— 下面的生命周期卸载会连带跑它，把该
+    // 会话**所有**终端（含用户自己开的）一起结束。所以先走一遍
+    // 控制器自己的 `close`：Agent 控制的终端按 `terminal_close`
+    // 工具的同一条路径干净地关掉（结束 shell、移除标签页、推送
+    // 列表变更），关闭结果也能逐个点名；其余终端留给随后的卸载。
+    report.terminals = await closeAgentTerminals(sessionId, ctx.get('agents')?.get(sessionId));
     for (const dispose of lifecycleDisposers(sessionId)) {
       try {
         await withinDeadline(Promise.resolve(dispose()), '卸载生命周期');
@@ -126,6 +134,82 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
       }
     }
     return report;
+  };
+
+  /**
+   * 一个终端此刻是否仍由该会话的 Agent 控制 —— 也就是删除时会被
+   * 关闭（而不是留给用户）的那一类：Agent 开的、未被接管的、也
+   * 未被 Agent 放弃的终端。与 `terminal_close` 工具的 `closeOrRelease`
+   * 规则同源。
+   * @param {Record<string, unknown>} info - 控制器 `list` 给出的一条终端信息。
+   * @returns {boolean} 删除会关闭它时为 true。
+   */
+  const agentControlled = (info) =>
+    info.origin === 'agent' && info.control === 'agent' && info.agentReleased !== true;
+
+  /**
+   * 卸载会话之前，先关掉它仍由 Agent 控制的终端。
+   *
+   * 按 `terminal_close` 工具的语义关闭：结束 shell 并移除标签页。
+   * 用户接管过、Agent 已放弃或用户自己打开的终端不在这里处理 ——
+   * 它们会随紧接着的生命周期卸载（owner 清理）一并结束，这是
+   * 宿主的既定规则（"Host 或 Session owner 卸载不保留终端"）。
+   * 关闭失败的终端不阻塞删除，但会被点名。
+   * @param {string} sessionId - 即将删除的会话。
+   * @param {any} agent - 该会话此刻在 Agent 注册表里的对象；非驻留会话为 undefined。
+   * @returns {Promise<{closed: string[], failures: string[]}>} 终端处置结果。
+   */
+  const closeAgentTerminals = async (sessionId, agent) => {
+    const outcome = { closed: [], failures: [] };
+    const controller = ctx.get('terminalController');
+    // 控制器的 `close(agent, id)` 需要真实的 Agent 对象（owner 记录
+    // 挂在 `agent.ctx` 上）；非驻留会话没有活着的 Agent，也就没有
+    // 活着的 owner —— 它的终端早已随 Agent 的卸载一起结束，
+    // 所以非驻留会话的删除根本没有终端可关。
+    if (agent === undefined || controller === undefined) return outcome;
+    if (typeof controller.list !== 'function' || typeof controller.close !== 'function') return outcome;
+    let terminals;
+    try {
+      terminals = controller.list(sessionId);
+    } catch {
+      return outcome;
+    }
+    if (!Array.isArray(terminals)) return outcome;
+    for (const info of terminals) {
+      if (!isRecord(info) || typeof info.id !== 'string') continue;
+      if (!agentControlled(info)) continue;
+      try {
+        await withinDeadline(Promise.resolve(controller.close(agent, info.id)), `关闭终端 ${info.id}`);
+        outcome.closed.push(info.id);
+      } catch (error) {
+        outcome.failures.push(`关闭终端 ${info.id} 失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return outcome;
+  };
+
+  /**
+   * 删除预览要披露的终端数量：按归属分开，预览文案据此说明
+   * 强制删除时哪些会被先关掉、哪些随卸载结束。
+   * @param {string} sessionId - 要检查的会话。
+   * @returns {{agent: number, user: number}} 各类终端数量。
+   */
+  const terminalCounts = (sessionId) => {
+    const counts = { agent: 0, user: 0 };
+    const controller = ctx.get('terminalController');
+    if (controller === undefined || typeof controller.list !== 'function') return counts;
+    let listed;
+    try {
+      listed = controller.list(sessionId);
+    } catch {
+      return counts;
+    }
+    for (const info of Array.isArray(listed) ? listed : []) {
+      if (!isRecord(info)) continue;
+      if (agentControlled(info)) counts.agent += 1;
+      else counts.user += 1;
+    }
+    return counts;
   };
 
   /**
@@ -258,6 +342,7 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
       evictable: lifecycleDisposers(sessionId).length > 0,
       cachePaths: projectionCheckpointsOf(sessionId),
       cwd: typeof header.cwd === 'string' && header.cwd !== '' ? header.cwd : undefined,
+      terminals: terminalCounts(sessionId),
     };
   };
 
@@ -273,6 +358,16 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
     const size = formatBytes(inspection.sizeBytes);
     if (size !== undefined) lines.push(`会话日志：${size}`);
     lines.push('同时清除该会话的投影缓存、它在工作目录所在仓库里的回退快照 ref（refs/dsh/revert-files/…），以及工作区注册表中的归档、置顶与成员记录。');
+    const { terminals } = inspection;
+    if (terminals !== undefined && terminals.agent + terminals.user > 0) {
+      const total = terminals.agent + terminals.user;
+      const parts = [];
+      if (terminals.agent > 0) parts.push(`${terminals.agent} 个仍由 Agent 控制的终端会先被关闭（shell 结束、标签页移除）`);
+      if (terminals.user > 0) parts.push(`${terminals.user} 个由你接管或自行打开的终端会随会话卸载一并结束`);
+      // 非驻留会话没有活着的终端：控制器里查不到它，计数为零，
+      // 所以走到这里的只会是即将被强制卸载的驻留会话。
+      lines.push(`该会话在侧栏里还有 ${total} 个终端，它们都会随这次删除结束：${parts.join('；')}。`);
+    }
     if (inspection.resident) {
       if (inspection.evictable) {
         lines.push(
@@ -379,12 +474,15 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
   const removeSession = async (sessionId, options = {}) => {
     let inspection = await inspectDeletion(sessionId);
     let evicted;
+    const terminals = { closed: [], failures: [] };
     if (inspection.resident) {
       if (options.force !== true) throw new Error('该会话仍在本次 DSH 运行中驻留，重启后再删除；或加上 --force 卸载它。');
       if (!inspection.evictable) {
         throw new Error('该会话仍在本次 DSH 运行中驻留，而且找不到它的生命周期边界，只能重启 DSH 后再删。');
       }
       evicted = await evictSession(sessionId);
+      terminals.closed.push(...evicted.terminals.closed);
+      terminals.failures.push(...evicted.terminals.failures);
       // 卸载之后重新检查：句柄若没关掉，文件会在下一次 flush 时
       // 被重建，所以这里必须相信重新读到的驻留状态，而不是猜测。
       inspection = await inspectDeletion(sessionId);
@@ -412,7 +510,7 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
     } catch (error) {
       ctx.logger?.warn?.(`revert-files: api-session/removed broadcast failed after deleting ${sessionId}: ${errorReason(error)}`);
     }
-    return { inspection, evicted, snapshots };
+    return { inspection, evicted, terminals, snapshots };
   };
 
   /**

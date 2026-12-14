@@ -37,6 +37,7 @@
 
 import { rm } from 'node:fs/promises';
 
+import RevertFilesRemote from './src/host/remote.js';
 import { isRecord, isPositiveTurn, errorReason } from './src/host/util.js';
 import { createGit } from './src/host/git.js';
 import { createRepo } from './src/host/repo.js';
@@ -292,4 +293,9 @@ export function apply(ctx) {
 
   registerRevertTool(ctx, { executeRequest });
   registerCommands(ctx, { executeRequest, inspectDeletion, describeDeletion, removeSession, parseDeleteLine });
+
+  // 删除会话的 Remote 入口：浏览器直接调用宿主，不借任何会话承载命令。
+  // 它与上面的命令通道共用同一份删除处理器；作为子插件挂在 `ctx` 下，
+  // 本插件卸载时它随之卸载，网关的发现也同步撤回。
+  ctx.plugin(RevertFilesRemote, { inspectDeletion, describeDeletion, removeSession });
 }

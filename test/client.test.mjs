@@ -368,13 +368,45 @@ let menuRegistration;
 let commandRowEntry;
 /** 删除流程可能选作命令承载的那些会话，以及它们的行。 */
 const carrierId = 'session-2';
-let carrierSession;
 let snapshotIds = [sessionId, carrierId];
 /** 覆盖特定行的列表元数据（`origin`/`blank` 等），用来断言承载者选择。 */
 let listRows = {};
 let refreshes = 0;
 /** Client 依次请求绑定的每一个会话 id。 */
 const askedFor = [];
+/** 假宿主：与真实宿主同一套措辞规则。 */
+const fakeHost = {
+  async call(channel, endpoint, payload) {
+    remoteCalls.push({ channel, endpoint, args: payload?.args });
+    if (channel !== '/api') return { ok: false, error: { code: 'unknown-channel', message: 'unknown channel' } };
+    if (endpoint === 'revertFiles/inspect') {
+      if (deleteInspectError !== undefined) {
+        return { ok: false, error: { code: 'revertFiles/deletion-failed', message: deleteInspectError } };
+      }
+      const forced = payload?.args?.options?.force === true;
+      const refused = deleteResident && !forced;
+      return {
+        ok: true,
+        value: {
+          refused,
+          text: refused
+            ? 'PLAN: remove session-1? 该会话仍在本次 DSH 运行中驻留'
+            : forced && deleteResident
+              ? 'PLAN: evict and remove session-1?'
+              : 'PLAN: remove session-1?',
+        },
+      };
+    }
+    if (endpoint === 'revertFiles/remove') {
+      if (deleteRemoveError !== undefined) {
+        return { ok: false, error: { code: 'revertFiles/deletion-failed', message: deleteRemoveError } };
+      }
+      return { ok: true, value: { text: 'DELETED session-1' } };
+    }
+    return { ok: false, error: { code: 'gateway/invocation-unavailable', message: 'no such endpoint' } };
+  },
+};
+
 plugin.apply({
   sessions: {
     binding: (id) => {
@@ -382,7 +414,6 @@ plugin.apply({
       // 只有仍在列表里的行才可能有绑定：撤掉的行不能再兜底当选。
       if (!snapshotIds.includes(id)) return undefined;
       if (id === sessionId && boundSession !== undefined) return { session: boundSession };
-      if (id === carrierId && carrierSession !== undefined) return { session: carrierSession };
       return undefined;
     },
     list: {
@@ -403,6 +434,7 @@ plugin.apply({
       return Promise.resolve();
     },
   },
+  connection: { rpc: fakeHost },
   effect: (run) => run(),
   locale: {
     register: (_ns, dicts) => {
@@ -728,62 +760,30 @@ check(
   JSON.stringify(afterFailure?.__props?.children),
 );
 
-// --- 删除会话是 Host 操作，在浏览器中确认 -------
-// 该行菜单自己的条目会打开确认卡片；在这张卡片的确认控件
-// 运行之前什么都不会被移除，而拒绝该检查的 Host（该
-// 会话仍驻留在此次 DSH 运行中）会展示出来，而不是给出一个
-// 只会失败的确认；驻留且可卸载时，卡片改用 `--force` 重新预览。
-const deleteCommands = [];
-let deletePlanKind = 'success';
-/** 让假 Host 回答"这个会话仍驻留在本次运行中"。 */
+// --- 删除会话是 Host 操作，由浏览器直接调用宿主 -------
+// 删除不再借任何会话承载命令：浏览器通过连接的 `/api` 通道直接调用
+// 宿主的 `revertFiles/inspect` 与 `revertFiles/remove`。于是侧栏里只剩
+// 一个会话时，它也能被删除 —— 没有承载会话，也就没有"必须有另一个
+// 会话"的前提。该行菜单自己的条目会打开确认卡片；在确认控件运行之前
+// 什么都不会被移除；驻留且可卸载的会话，卡片按"强制"重新索取一份
+// 预览，于是用户看到的是"卸载再删"而不是一个只会失败的按钮。
+/** 浏览器向宿主发出的每一次 Remote 调用。 */
+const remoteCalls = [];
+/** 让假宿主回答"这个会话仍驻留在本次运行中"。 */
 let deleteResident = false;
-let carrierAdmission = { ok: true, value: { matched: true } };
-carrierSession = {
-  eventSource: eventSource(),
-  events: remoteJournalStream,
-  command: (line) => {
-    deleteCommands.push(line);
-    // 没有该命令（或没有任何命令可达）的 Host 不会记录生命周期日志。
-    if (carrierAdmission.ok !== true || carrierAdmission.value?.matched !== true) return Promise.resolve(carrierAdmission);
-    const commandId = `del-${deleteCommands.length}`;
-    const plan = line.includes('--plan');
-    const forced = line.includes('--force');
-    // 驻留会话的普通预览被拒绝；带 --force 的预览说明卸载。
-    const residentRefusal = plan && deleteResident && !forced;
-    entries.push({
-      event: {
-        type: 'command/run',
-        seq: (lifecycleSeq += 1),
-        data: { commandId, name: 'delete-session', args: line.replace(/^\/delete-session\s*/, '') },
-      },
-    });
-    entries.push({
-      event: {
-        type: 'command/done',
-        seq: (lifecycleSeq += 1),
-        data: {
-          commandId,
-          kind: residentRefusal ? 'error' : plan ? deletePlanKind : 'success',
-          text: residentRefusal
-            ? 'PLAN: remove session-1? 该会话仍在本次 DSH 运行中驻留'
-            : plan && forced
-              ? 'PLAN: evict and remove session-1?'
-              : plan
-                ? 'PLAN: remove session-1?'
-                : 'DELETED session-1',
-        },
-      },
-    });
-    publish();
-    return Promise.resolve(carrierAdmission);
-  },
-};
+/** 让假宿主在检查时以业务错误作答。 */
+let deleteInspectError;
+/** 让假宿主在删除时以业务错误作答。 */
+let deleteRemoveError;
 const Overlay = () => createElement(overlayComponent, { t: (key) => key });
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const cardOf = () => passNodes.find((node) => node.className === 'dshrvcard');
 const buttonOf = () => passNodes.find((node) => String(node.className).includes('dshrvprimary'));
 /** 卡片自身的文案：标题和正文在其子节点上，而不是卡片节点上。 */
 const cardTextOf = (card) => (card === undefined ? '' : card.children.map((child) => child.textContent).join('|'));
+/** 假宿主收到的检查与删除调用，各自单独列出。 */
+const inspectCalls = () => remoteCalls.filter((call) => call.endpoint === 'revertFiles/inspect');
+const removeCalls = () => remoteCalls.filter((call) => call.endpoint === 'revertFiles/remove');
 
 container.children.length = 0;
 document.body.children.length = 0;
@@ -812,12 +812,12 @@ actions[0]?.run();
 await tick();
 check(
   'a deletion click asks the Host to inspect the Session first',
-  deleteCommands.length === 1 && deleteCommands[0] === `/delete-session --id ${sessionId} --plan`,
-  JSON.stringify(deleteCommands),
+  inspectCalls().length === 1 && inspectCalls()[0]?.args?.sessionId === sessionId && inspectCalls()[0]?.args?.options?.force !== true,
+  JSON.stringify(remoteCalls),
 );
 check(
-  'the command runs in a carrier Session, never in the target',
-  askedFor.includes(carrierId) && !askedFor.includes(sessionId),
+  'the inspection reaches the Host directly, through no Session',
+  !askedFor.includes(sessionId) && !askedFor.includes(carrierId),
   JSON.stringify(askedFor),
 );
 const deleteCard = cardOf();
@@ -830,20 +830,24 @@ check('a deletable Session offers a confirm control', buttonOf() !== undefined);
 
 buttonOf()?.__props?.onClick?.();
 await tick();
-check('confirming executes the deletion once', deleteCommands[1] === `/delete-session --id ${sessionId}`, JSON.stringify(deleteCommands));
+check(
+  'confirming executes the deletion once',
+  removeCalls().length === 1 && removeCalls()[0]?.args?.sessionId === sessionId && removeCalls()[0]?.args?.options?.force !== true,
+  JSON.stringify(remoteCalls),
+);
 check('the card closes once the Host removed the Session', cardOf() === undefined);
 check('the Session baseline is re-pulled after a deletion', refreshes === 1, String(refreshes));
 
-// 驻留会话：普通预览被拒绝，卡片用 --force 再问一次，
-// 于是用户看到的是"卸载再删"而不是一个只会失败的按钮。
+// 驻留会话：普通预览被拒绝，卡片按"强制"再问一次，于是用户看到的
+// 是"卸载再删"而不是一个只会失败的按钮。
 deleteResident = true;
-deleteCommands.length = 0;
+remoteCalls.length = 0;
 menuRegistration.resolve({ sessionId, displayTitle: 'Rollback demo' })[0].run();
 await tick();
 check(
-  'a resident Session is re-previewed with --force',
-  deleteCommands.length === 2 && deleteCommands[1] === `/delete-session --id ${sessionId} --plan --force`,
-  JSON.stringify(deleteCommands),
+  'a resident Session is re-inspected with force',
+  inspectCalls().length === 2 && inspectCalls()[1]?.args?.options?.force === true,
+  JSON.stringify(remoteCalls),
 );
 const forcedCard = cardOf();
 check(
@@ -863,169 +867,74 @@ check(
 buttonOf()?.__props?.onClick?.();
 await tick();
 check(
-  'confirming a forced deletion passes --force',
-  deleteCommands[2] === `/delete-session --id ${sessionId} --force`,
-  JSON.stringify(deleteCommands),
+  'confirming a forced deletion passes force',
+  removeCalls().length === 1 && removeCalls()[0]?.args?.options?.force === true,
+  JSON.stringify(remoteCalls),
 );
 check('the forced card closes once the Host removed the Session', cardOf() === undefined);
 deleteResident = false;
 
-// 拒绝该检查的 Host 仍会用它的原因作答；卡片先按 `--force`
-// 再问一次，被拒绝时展示的仍是普通预览那条原因。
-deletePlanKind = 'error';
+// 宿主以业务错误拒绝检查（存储布局不符这类无法靠卸载解决的原因）时，
+// 卡片先按"强制"再问一次，仍被拒绝就只展示宿主给出的原因。
+deleteInspectError = '会话目录的命名与存储布局不符，拒绝删除。';
+remoteCalls.length = 0;
 menuRegistration.resolve({ sessionId, displayTitle: 'Rollback demo' })[0].run();
+await tick();
 await tick();
 const refusedCard = cardOf();
 check(
   'a refused inspection is shown in the card',
-  cardTextOf(refusedCard).includes('PLAN: remove session-1?'),
+  cardTextOf(refusedCard).includes('会话目录的命名与存储布局不符'),
   cardTextOf(refusedCard),
 );
 check('a refused deletion offers no confirm control', refusedCard !== undefined && buttonOf() === undefined);
-passNodes.find((node) => node.className === 'dshrvbtn')?.__props?.onClick?.();
-await tick();
-
-// 强制预览同样被拒绝（布局不符这类无法靠卸载解决的原因）时，
-// 卡片展示的是普通预览给出的原因，而不是"强制"那一版。
-// 这个假 Host 让两份预览给出可区分的报告：PLAIN PLAN / FORCED PLAN。
-let forcePlanKind = 'success';
-carrierSession = { ...carrierSession, command: (line) => {
-  deleteCommands.push(line);
-  const commandId = `del-${deleteCommands.length}`;
-  const plan = line.includes('--plan');
-  entries.push({
-    event: {
-      type: 'command/run',
-      seq: (lifecycleSeq += 1),
-      data: { commandId, name: 'delete-session', args: line.replace(/^\/delete-session\s*/, '') },
-    },
-  });
-  entries.push({
-    event: {
-      type: 'command/done',
-      seq: (lifecycleSeq += 1),
-      data: {
-        commandId,
-        kind: plan ? (line.includes('--force') ? forcePlanKind : deletePlanKind) : 'success',
-        text: plan && line.includes('--force') ? 'FORCED PLAN' : plan ? 'PLAIN PLAN' : 'DELETED',
-      },
-    },
-  });
-  publish();
-  return Promise.resolve(carrierAdmission);
-} };
-forcePlanKind = 'error';
-menuRegistration.resolve({ sessionId, displayTitle: 'Rollback demo' })[0].run();
-// 普通预览被拒绝后还要再发一次 --force 预览，所以这里多等一轮。
-await tick();
-await tick();
-const bothRefused = cardOf();
 check(
-  'a doubly refused deletion shows the plain reason, not the forced one',
-  cardTextOf(bothRefused).includes('PLAIN PLAN') && !cardTextOf(bothRefused).includes('FORCED PLAN'),
-  cardTextOf(bothRefused),
-);
-check('a doubly refused deletion offers no confirm control', bothRefused !== undefined && buttonOf() === undefined);
-passNodes.find((node) => node.className === 'dshrvbtn')?.__props?.onClick?.();
-await tick();
-forcePlanKind = 'success';
-
-// 子 Agent 行与空白新会话行都不能承载命令：宿主的 resolveAgent 对
-// subagent 会话直接回 session/agent-busy，空白会话则没有可运行命令的
-// Agent。挑中它们只会让用户看到"没能送进承载会话"—— 这两类行必须被跳过。
-deletePlanKind = 'success';
-// 只留这两类行：目标之外没有任何可承载命令的会话。`session-2`
-// （carrierId）从列表里撤掉，并清掉它借来的绑定，否则它会兜底当选。
-snapshotIds = [sessionId, 'child-subagent', 'blank-new'];
-listRows = {
-  'child-subagent': { origin: 'subagent' },
-  // 即便它被主视图保留，也不能当承载者。
-  'blank-new': { blank: true, retainedBy: { mainView: 1 } },
-};
-const savedCarrierSession = carrierSession;
-carrierSession = undefined;
-deleteCommands.length = 0;
-const probesBefore = askedFor.length;
-menuRegistration.resolve({ sessionId, displayTitle: 'Rollback demo' })[0].run();
-await tick();
-const probes = askedFor.slice(probesBefore);
-check(
-  'a subagent row is never used as the carrier',
-  !probes.includes('child-subagent'),
-  JSON.stringify(probes),
-);
-check(
-  'a blank new Session is never used as the carrier',
-  !probes.includes('blank-new'),
-  JSON.stringify(probes),
-);
-check('no carrier is probed when only unusable rows exist', probes.length === 0, JSON.stringify(probes));
-const noUsableCard = cardOf();
-check(
-  'no usable carrier is reported instead of sending the command',
-  noUsableCard !== undefined && cardTextOf(noUsableCard).includes('delete.noCarrier'),
-  cardTextOf(noUsableCard),
-);
-check('a command with no usable carrier sends nothing', deleteCommands.length === 0, JSON.stringify(deleteCommands));
-passNodes.find((node) => node.className === 'dshrvbtn')?.__props?.onClick?.();
-await tick();
-carrierSession = savedCarrierSession;
-
-// 同一份列表里只要有一个真正的对话行，就选它而不是子 Agent 行。
-snapshotIds = [sessionId, 'child-subagent', carrierId];
-listRows = { 'child-subagent': { origin: 'subagent' } };
-deleteCommands.length = 0;
-menuRegistration.resolve({ sessionId, displayTitle: 'Rollback demo' })[0].run();
-await tick();
-check(
-  'a real conversation wins over a subagent row',
-  deleteCommands[0] === `/delete-session --id ${sessionId} --plan` && askedFor.includes(carrierId),
-  JSON.stringify({ deleteCommands, askedFor }),
+  'a doubly refused deletion asks for force once and then stops',
+  inspectCalls().length === 2 && removeCalls().length === 0,
+  JSON.stringify(remoteCalls),
 );
 passNodes.find((node) => node.className === 'dshrvbtn')?.__props?.onClick?.();
 await tick();
-listRows = {};
+deleteInspectError = undefined;
 
-// 没有另一个会话可以承载该命令时，流程会预先拒绝，
-// 而不是打开它即将移除的那个会话。
-deletePlanKind = 'success';
+// 列表里只剩目标自己：这是用户报告的场景。删除不依赖任何会话，
+// 所以这一次必须照常走到确认卡片，而不是预先拒绝。
 snapshotIds = [sessionId];
+remoteCalls.length = 0;
 menuRegistration.resolve({ sessionId, displayTitle: 'Rollback demo' })[0].run();
 await tick();
-const carrierlessCard = cardOf();
-// 列表里只剩目标自己：这不是"没选好会话"，而是根本没有第二个会话。
+const onlyCard = cardOf();
 check(
-  'a deletion with only the target row says there is no other Session',
-  cardTextOf(carrierlessCard).includes('delete.selfOnly'),
-  cardTextOf(carrierlessCard),
+  'the only Session in the sidebar can still be deleted',
+  onlyCard !== undefined && cardTextOf(onlyCard).includes('PLAN: remove session-1?') && buttonOf() !== undefined,
+  cardTextOf(onlyCard),
 );
-
-// 从未加载该命令的 Host（DSH 未重启）与一行从未
-// 到达任何 Agent 的文本，会与仅仅速度慢的 Host 区分开。
+check(
+  'deleting the only Session asks no other Session for anything',
+  askedFor.length === 0 && inspectCalls().length === 1,
+  JSON.stringify({ askedFor, remoteCalls }),
+);
+buttonOf()?.__props?.onClick?.();
+await tick();
+check('confirming removes the only Session', removeCalls().length === 1 && cardOf() === undefined, JSON.stringify(remoteCalls));
 snapshotIds = [sessionId, carrierId];
-carrierAdmission = { ok: true, value: { matched: false } };
+
+// 宿主在删除时报错：卡片留下并展示原因，而不是假装成功。
+deleteRemoveError = '没能把这个会话从本次运行中卸载，重启 DSH 后再删除。';
+remoteCalls.length = 0;
 menuRegistration.resolve({ sessionId, displayTitle: 'Rollback demo' })[0].run();
 await tick();
-const unloadedCard = cardOf();
+buttonOf()?.__props?.onClick?.();
+await tick();
+const failedCard = cardOf();
 check(
-  'a host without the command names that cause',
-  cardTextOf(unloadedCard).includes('delete.unavailable'),
-  cardTextOf(unloadedCard),
+  'a failed removal keeps the card and names the reason',
+  failedCard !== undefined && cardTextOf(failedCard).includes('没能把这个会话从本次运行中卸载'),
+  cardTextOf(failedCard),
 );
-check('an unloaded command offers no confirm control', unloadedCard !== undefined && buttonOf() === undefined);
 passNodes.find((node) => node.className === 'dshrvbtn')?.__props?.onClick?.();
 await tick();
-
-carrierAdmission = { ok: false, value: { matched: false } };
-menuRegistration.resolve({ sessionId, displayTitle: 'Rollback demo' })[0].run();
-await tick();
-const unreachableCard = cardOf();
-check(
-  'a line that reached no Agent names that cause',
-  cardTextOf(unreachableCard).includes('delete.refusedByCarrier'),
-  cardTextOf(unreachableCard),
-);
-carrierAdmission = { ok: true, value: { matched: true } };
+deleteRemoveError = undefined;
 
 // --- 宿主认领了命令却从不回报 ---------------------------
 // 这种情况下没有一份可以照着做的清单。撤回不可逆，所以卡片

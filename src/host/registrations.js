@@ -239,12 +239,14 @@ export function registerCommands(ctx, { executeRequest, inspectDeletion, describ
           const blocked = inspection.resident && (request.force !== true || !inspection.evictable);
           return { kind: blocked ? 'error' : 'success', text: describeDeletion(inspection, { force: request.force === true }) };
         }
-        const { inspection: removed, evicted, snapshots } = await removeSession(request.sessionId, {
+        const { inspection: removed, evicted, terminals, snapshots } = await removeSession(request.sessionId, {
           force: request.force === true,
           policySession: carrierId,
         });
         const lines = [`已永久删除会话 ${request.sessionId}。`];
         if (evicted !== undefined) lines.push('删除前已把这个会话从本次 DSH 运行中卸载。');
+        if (terminals.closed.length > 0) lines.push(`已关闭它的 ${terminals.closed.length} 个 Agent 终端。`);
+        for (const failure of terminals.failures) lines.push(failure);
         if (removed.directory !== undefined) lines.push(`目录已移除：${removed.directory}`);
         if (snapshots.removed > 0) {
           lines.push(`顺带清掉了它在 ${snapshots.repo} 里的 ${snapshots.removed} 条快照 ref 与私有索引。`);

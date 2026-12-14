@@ -9,7 +9,7 @@
 | 功能 | 入口 | 主要实现 |
 | --- | --- | --- |
 | 回退 | 消息行「撤回」、审查面板单文件「撤回」、`/revert`、`revert_files` 工具 | `src/host/snapshot.js` `restore.js` `conversation.js` `revert-service.js` |
-| 删除会话 | 会话行 `…` 菜单、`/delete-session` | `src/host/deletion.js` |
+| 删除会话 | 会话行 `…` 菜单（浏览器直连宿主）、`/delete-session` | `src/host/deletion.js` `src/host/remote.js` |
 
 ## 目录结构
 
@@ -29,12 +29,13 @@
 │       ├── restore.js        # 文件恢复引擎
 │       ├── conversation.js   # 对话回滚
 │       ├── deletion.js       # 删除会话
+│       ├── remote.js         # 删除会话的 Remote 入口（浏览器直连宿主，不经过会话）
 │       ├── revert-service.js # 预览 / 报告 / 执行编排
 │       └── registrations.js  # 工具与命令注册
 └── test/{harness,host.test,client.test}.mjs
 ```
 
-依赖单向：`contract → util/parse/limits → git → repo → snapshot/restore/conversation/deletion → revert-service → registrations → index`，各模块用 `createXxx({...})` 注入依赖，互不回头依赖，无循环。
+依赖单向：`contract → util/parse/limits → git → repo → snapshot/restore/conversation/deletion → revert-service → registrations → index`；`remote.js` 只依赖装配好的删除处理器。各模块用 `createXxx({...})` 注入依赖，互不回头依赖，无循环。
 
 ## 工作原理（简述）
 
@@ -46,7 +47,11 @@
 5. **回收**：每会话保留最近 200 轮快照 + 5 个反悔点，落点即裁；`/revert --gc [--keep N] [--prune]` 扫全场并清孤儿私有索引。
 
 **删除会话**
-`inspectDeletion`（校验目录/缓存/根）→ 预览卡片 → `removeSession`：驻留会话需 `--force`，先 `workspace/session-stop` + 调用 `agentLoop.lifecycle` 卸载，再删会话目录、投影缓存、注册表记录、仓库快照 ref，最后广播 `api-session/removed`。
+`inspectDeletion`（校验目录/缓存/根，并统计该会话在侧栏里的持久终端）→ 预览卡片 → `removeSession`：驻留会话需 `--force`，先 `workspace/session-stop`，再通过 `terminalController.close(agent, id)` 关掉仍由 Agent 控制的终端，然后调用 `agentLoop.lifecycle` 卸载（其余终端随 owner 清理一并结束），最后删会话目录、投影缓存、注册表记录、仓库快照 ref，并广播 `api-session/removed`。
+
+**删除不依赖任何会话。** 浏览器侧的删除卡片通过连接的 `/api` 通道直接调用宿主的 Remote 方法 `revertFiles/inspect` 与 `revertFiles/remove`（`src/host/remote.js`，网关按源码模式发现），不借任何会话承载命令，所以侧栏里只剩一个会话时它也能被删除。`/delete-session` 命令仍可供 Agent 使用，两条通道共用同一份删除处理器。
+
+持久终端（DSH 的「Persistent terminals」）归 `terminalController` 的 owner 记录所有，而 owner 挂在会话 Agent 的 `agent.ctx` 上：Agent 卸载即全部结束。所以非驻留会话没有终端可关；强制删除驻留会话时，预览会点名终端数量，Agent 终端先被逐个关闭并在报告里列出，关闭失败只点名、不阻塞删除。
 
 ## 关键保证
 
@@ -59,7 +64,8 @@
 ## 环境要求
 
 - DSH，装配 `@deepseek-ai/dsh-client-ui-chat`、`-deliverables`、`-context-menu`。
-- 宿主注入 `fs`、`tools`、`commands`（必需）；`subprocess`、`sessions`（回退必需）；`sessionPersistence`、`workspaceRegistry`、`storage`（删除必需）。
+- 宿主注入 `fs`、`tools`、`commands`（必需）；`subprocess`、`sessions`（回退必需）；`sessionPersistence`、`workspaceRegistry`、`storage`（删除必需）；`terminalController`、`agents`（删除时清理持久终端，缺失则跳过）。
+- 浏览器侧删除依赖客户端自带的 `connection` 服务；宿主侧 Remote 入口依赖 `@deepseek-ai/dsh-typert-protocol`，已在 `peerDependencies` 声明，由 DSH 的运行时解析从安装目录提供。
 - 会话工作目录须是 **Git 仓库**，`git` 在 `PATH`。
 
 ## 安装与启用

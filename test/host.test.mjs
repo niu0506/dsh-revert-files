@@ -142,7 +142,7 @@ const subprocess = {
  * 捕获的处理器与注册项，以及一个警告会被断言而非忽略的日志器——否则
  * 被吞掉的快照失败只会表现为超时。
  * @param {{sessionId: string, session: any, services?: Record<string, any>, seam?: any, cordis?: any}} options - 会话、任何额外服务、可选的 subprocess 缝隙，以及可选的 `ctx.parallel`/`ctx.registry`（强制删除要用的宿主边界）。
- * @returns {{ctx: any, handlers: Map<string, any>, tools: any[], commands: any[], warnings: string[], emitted: any[]}} 该缝隙。
+ * @returns {{ctx: any, handlers: Map<string, any>, tools: any[], commands: any[], warnings: string[], emitted: any[], children: any[]}} 该缝隙。
  */
 const makeContext = ({ sessionId, session, services = {}, seam = subprocess, cordis = {} }) => {
   const handlers = new Map();
@@ -150,6 +150,7 @@ const makeContext = ({ sessionId, session, services = {}, seam = subprocess, cor
   const commands = [];
   const warnings = [];
   const emitted = [];
+  const children = [];
   const ctx = {
     get(name) {
       if (name === 'subprocess') return seam;
@@ -162,6 +163,13 @@ const makeContext = ({ sessionId, session, services = {}, seam = subprocess, cor
     emit: (name, ...args) => emitted.push([name, ...args]),
     tools: { register: (definition) => tools.push(definition) },
     commands: { register: (definition) => commands.push(definition) },
+    // 子插件（删除会话的 Remote 服务）：与 Cordis 一样以 `new Cls(ctx, config)`
+    // 构造类插件，并记下实例供检查直接驱动。
+    plugin(Plugin, config) {
+      const instance = new Plugin(ctx, config);
+      children.push(instance);
+      return instance;
+    },
     logger: { warn: (message) => warnings.push(String(message)) },
     fs: {
       resolve: async (target) => target,
@@ -170,7 +178,7 @@ const makeContext = ({ sessionId, session, services = {}, seam = subprocess, cor
     ...(cordis.parallel === undefined ? {} : { parallel: cordis.parallel }),
     ...(cordis.registry === undefined ? {} : { registry: cordis.registry }),
   };
-  return { ctx, handlers, tools, commands, warnings, emitted };
+  return { ctx, handlers, tools, commands, warnings, emitted, children };
 };
 
 /**
@@ -1182,6 +1190,135 @@ check('a forced deletion stops the Session work first', forcedStops >= 1, String
 check('a forced deletion runs the lifecycle cleanup', forcedCleanups === 1, String(forcedCleanups));
 check('a forced deletion removes the directory', !fs.existsSync(forcedDir), forcedDone.text);
 
+// 驻留会话在侧栏里还开着终端：Agent 控制的终端先走控制器的
+// `close(agent, id)` 干净地关掉，而且必须发生在生命周期卸载之前；
+// 用户接管或自行打开的终端不在这里关（它们随卸载一并结束）。
+const termId = 'session-terminals';
+const termDir = path.join(deleteHome, 'sessions', '--work--', termId);
+fs.mkdirSync(termDir, { recursive: true });
+const termLog = path.join(termDir, 'session.v4.jsonl.zstd');
+fs.writeFileSync(termLog, 'terminals');
+let termResident = true;
+const termAgent = { id: termId, cancel: () => {}, whenIdle: async () => {} };
+const termCalls = [];
+let termTeardownAt = -1;
+const termTerminals = [
+  { id: 't-agent', origin: 'agent', control: 'agent', state: 'running' },
+  { id: 't-taken', origin: 'agent', control: 'user', state: 'running' },
+  { id: 't-user', origin: 'user', control: 'user', state: 'running' },
+];
+const termServices = () => ({
+  ...deletedServices(),
+  sessionPersistence: {
+    root: path.join(deleteHome, 'sessions'),
+    stat: async (id) =>
+      id === termId
+        ? { header: { id, cwd: '/work' }, sizeBytes: 9, location: { kind: 'jsonl', path: termLog } }
+        : undefined,
+  },
+  sessions: { get: (id) => (id === termId && termResident ? {} : undefined) },
+  agents: { get: (id) => (id === termId && termResident ? termAgent : undefined) },
+  terminalController: {
+    list: (id) => {
+      termCalls.push(`list:${id}`);
+      return id === termId ? termTerminals : [];
+    },
+    close: async (agent, id) => {
+      termCalls.push(`close:${agent?.id}:${id}`);
+    },
+  },
+});
+const termSeam = makeContext({
+  sessionId: carrierId,
+  session: {},
+  services: termServices(),
+  cordis: {
+    parallel: async () => {},
+    registry: fakeRegistry(termId, () => {
+      termTeardownAt = termCalls.length;
+      termResident = false;
+    }),
+  },
+});
+apply(termSeam.ctx);
+const termHandler = termSeam.commands.find((definition) => definition.name === DELETE_COMMAND)?.handler;
+const termPlan = await termHandler({ agent: { id: carrierId }, rawInput: `--id ${termId} --plan --force` });
+check(
+  'a plan discloses the Agent terminals that will close',
+  termPlan.kind === 'success' && termPlan.text.includes('1 个仍由 Agent 控制的终端会先被关闭'),
+  termPlan.text,
+);
+check(
+  'a plan discloses the terminals that end with the unload',
+  termPlan.text.includes('2 个由你接管或自行打开的终端会随会话卸载一并结束'),
+  termPlan.text,
+);
+check('a plan closes nothing', !termCalls.some((entry) => entry.startsWith('close:')), JSON.stringify(termCalls));
+const termDone = await termHandler({ agent: { id: carrierId }, rawInput: `--id ${termId} --force` });
+check('a forced deletion with terminals succeeds', termDone.kind === 'success', termDone.text);
+check(
+  'only the Agent-controlled terminal is closed through the controller',
+  termCalls.includes(`close:${termId}:t-agent`) && !termCalls.includes(`close:${termId}:t-taken`) && !termCalls.includes(`close:${termId}:t-user`),
+  JSON.stringify(termCalls),
+);
+check(
+  'the close precedes the lifecycle teardown',
+  termTeardownAt >= 0 && termCalls.indexOf(`close:${termId}:t-agent`) < termTeardownAt,
+  `${JSON.stringify(termCalls)} teardown=${termTeardownAt}`,
+);
+check(
+  'the deletion report names the closed Agent terminals',
+  termDone.text.includes('已关闭它的 1 个 Agent 终端'),
+  termDone.text,
+);
+check('a forced deletion with terminals removes the directory', !fs.existsSync(termDir), termDone.text);
+
+// 控制器关闭某个终端失败：删除照常完成，但失败被点名。
+const termFailId = 'session-termfail';
+const termFailDir = path.join(deleteHome, 'sessions', '--work--', termFailId);
+fs.mkdirSync(termFailDir, { recursive: true });
+const termFailLog = path.join(termFailDir, 'session.v4.jsonl.zstd');
+fs.writeFileSync(termFailLog, 'termfail');
+let termFailResident = true;
+const termFailServices = () => ({
+  ...deletedServices(),
+  sessionPersistence: {
+    root: path.join(deleteHome, 'sessions'),
+    stat: async (id) =>
+      id === termFailId
+        ? { header: { id, cwd: '/work' }, sizeBytes: 9, location: { kind: 'jsonl', path: termFailLog } }
+        : undefined,
+  },
+  sessions: { get: (id) => (id === termFailId && termFailResident ? {} : undefined) },
+  agents: { get: (id) => (id === termFailId && termFailResident ? { id: termFailId } : undefined) },
+  terminalController: {
+    list: (id) => (id === termFailId ? [{ id: 't-stuck', origin: 'agent', control: 'agent', state: 'running' }] : []),
+    close: async () => {
+      throw new Error('provider refused');
+    },
+  },
+});
+const termFailSeam = makeContext({
+  sessionId: carrierId,
+  session: {},
+  services: termFailServices(),
+  cordis: {
+    parallel: async () => {},
+    registry: fakeRegistry(termFailId, () => {
+      termFailResident = false;
+    }),
+  },
+});
+apply(termFailSeam.ctx);
+const termFailHandler = termFailSeam.commands.find((definition) => definition.name === DELETE_COMMAND)?.handler;
+const termFailDone = await termFailHandler({ agent: { id: carrierId }, rawInput: `--id ${termFailId} --force` });
+check('a terminal that refuses to close does not block the deletion', termFailDone.kind === 'success', termFailDone.text);
+check(
+  'a terminal that refuses to close is named in the report',
+  termFailDone.text.includes('关闭终端 t-stuck 失败') && termFailDone.text.includes('provider refused'),
+  termFailDone.text,
+);
+
 // 驻留但找不到生命周期边界：拒绝并说明只能重启，绝不猜测着删。
 const opaqueId = 'session-opaque';
 const opaqueDir = path.join(deleteHome, 'sessions', '--work--', opaqueId);
@@ -1215,6 +1352,157 @@ check(
 );
 const opaqueRun = await opaqueHandler({ agent: { id: carrierId }, rawInput: `--id ${opaqueId} --force` });
 check('an unlabelled lifecycle leaves the log alone', opaqueRun.kind === 'error' && fs.existsSync(opaqueLog), opaqueRun.text);
+
+// --- 删除会话的 Remote 入口：浏览器直接调用宿主，不经过任何会话 -------
+// 同一份删除处理器，换一条到达路径。侧栏里只剩一个会话时它也能被删：
+// 没有承载会话，也就没有"必须有另一个会话"的前提。
+const remoteOf = (seam) => seam.children.find((child) => child?.typertRemote?.namespace === 'revertFiles');
+// 远程删除有自己的会话夹具，这样命令通道后面的删除断言仍有东西可删。
+const remoteId = 'session-remote';
+const remoteDir = path.join(deleteHome, 'sessions', '--work--', remoteId);
+fs.mkdirSync(remoteDir, { recursive: true });
+const remoteLog = path.join(remoteDir, 'session.v4.jsonl.zstd');
+fs.writeFileSync(remoteLog, 'remote');
+const remoteServices = () => ({
+  ...deletedServices(),
+  sessionPersistence: {
+    root: path.join(deleteHome, 'sessions'),
+    stat: async (id) =>
+      id === remoteId
+        ? { header: { id, cwd: '/work' }, sizeBytes: 6, location: { kind: 'jsonl', path: remoteLog } }
+        : undefined,
+  },
+});
+const remoteSeam = makeContext({ sessionId: carrierId, session: {}, services: remoteServices() });
+apply(remoteSeam.ctx);
+const remote = remoteOf(remoteSeam);
+check('the host mounts the deletion Remote service', remote !== undefined);
+check(
+  'the Remote service marks inspect and remove as Remote methods',
+  JSON.stringify(
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(remote), '@deepseek-ai/dsh-typert-protocol/remote-methods')?.value,
+  ) ===
+    JSON.stringify({
+      version: 1,
+      methods: [
+        { method: 'inspect', invocation: { kind: 'direct' } },
+        { method: 'remove', invocation: { kind: 'direct' } },
+      ],
+    }),
+);
+
+// 网关的源码模式（SRC）从方法源码里读参数名：逐个要求匹配纯标识符，
+// 解构、默认值、剩余参数都会让整条调用以 `gateway/signature-invalid` 失败
+// —— 浏览器里就是"删除点不动"。这里用网关同一套规则校验，免得以后
+// 给参数加个 `= {}` 就把删除通道打断。
+const gatewayParameterNames = (callable) => {
+  const source = Function.prototype.toString.call(callable);
+  const open = source.indexOf('(');
+  const close = source.indexOf(')', open + 1);
+  if (open < 0 || close < 0) return undefined;
+  const body = source.slice(open + 1, close).trim();
+  return body === '' ? [] : body.split(',').map((part) => part.trim());
+};
+for (const method of ['inspect', 'remove']) {
+  const parts = gatewayParameterNames(remote[method]);
+  check(
+    `the Remote method ${method} uses plain identifier parameters`,
+    Array.isArray(parts) && parts.length > 0 && parts.every((part) => /^[$A-Z_a-z][$\w]*$/u.test(part)),
+    `${method}(${Array.isArray(parts) ? parts.join(', ') : '?'})`,
+  );
+  // 键名撞上宿主的查找参数，网关会把它当成需要解析的身份而不是普通 JSON。
+  check(
+    `the Remote method ${method} avoids Host lookup parameter names`,
+    parts.every((part) => !['agent', 'session', 'signal', 'workspaceFileScope'].includes(part)),
+    parts.join(', '),
+  );
+}
+const remotePlan = await remote.inspect(remoteId, {});
+check(
+  'a Remote inspection reports the artifacts and is confirmable',
+  remotePlan.refused === false && remotePlan.text.includes(remoteDir) && remotePlan.inspection?.sessionId === remoteId,
+  remotePlan.text,
+);
+check('a Remote inspection removes nothing', fs.existsSync(remoteLog));
+
+// 驻留会话：非强制的检查以拒绝作答，带 force 才给出可确认的"卸载再删"。
+const remoteResidentId = 'session-remote-resident';
+const remoteResidentDir = path.join(deleteHome, 'sessions', '--work--', remoteResidentId);
+fs.mkdirSync(remoteResidentDir, { recursive: true });
+const remoteResidentLog = path.join(remoteResidentDir, 'session.v4.jsonl.zstd');
+fs.writeFileSync(remoteResidentLog, 'resident');
+let remoteResidentLive = true;
+const remoteResidentSeam = makeContext({
+  sessionId: carrierId,
+  session: {},
+  services: {
+    ...deletedServices(),
+    sessionPersistence: {
+      root: path.join(deleteHome, 'sessions'),
+      stat: async (id) =>
+        id === remoteResidentId
+          ? { header: { id, cwd: '/work' }, sizeBytes: 8, location: { kind: 'jsonl', path: remoteResidentLog } }
+          : undefined,
+    },
+    sessions: { get: (id) => (id === remoteResidentId && remoteResidentLive ? {} : undefined) },
+  },
+  cordis: {
+    parallel: async () => {},
+    registry: fakeRegistry(remoteResidentId, () => {
+      remoteResidentLive = false;
+    }),
+  },
+});
+apply(remoteResidentSeam.ctx);
+const remoteResident = remoteOf(remoteResidentSeam);
+const remoteResidentPlan = await remoteResident.inspect(remoteResidentId, {});
+check(
+  'a Remote inspection of a resident Session is refused without force',
+  remoteResidentPlan.refused === true && remoteResidentPlan.text.includes('驻留'),
+  remoteResidentPlan.text,
+);
+const remoteForcedPlan = await remoteResident.inspect(remoteResidentId, { force: true });
+check(
+  'a forced Remote inspection explains the eviction and is confirmable',
+  remoteForcedPlan.refused === false && remoteForcedPlan.text.includes('卸载'),
+  remoteForcedPlan.text,
+);
+check('the Remote inspections evicted nothing', remoteResidentLive === true && fs.existsSync(remoteResidentLog));
+const remoteForcedRemoved = await remoteResident.remove(remoteResidentId, { force: true });
+check(
+  'a forced Remote removal evicts first and reports it',
+  remoteResidentLive === false && remoteForcedRemoved.text.includes('卸载') && !fs.existsSync(remoteResidentDir),
+  remoteForcedRemoved.text,
+);
+
+// 不存在的会话：业务错误以带稳定码的错误回到浏览器，而不是抛出一个裸字符串。
+let remoteFailure;
+try {
+  await remote.inspect('session-absent', {});
+} catch (error) {
+  remoteFailure = error;
+}
+check(
+  'a Remote failure carries the reason and a stable code',
+  remoteFailure instanceof Error &&
+    remoteFailure.code === 'revertFiles/deletion-failed' &&
+    remoteFailure.message.includes('落盘记录'),
+  String(remoteFailure),
+);
+
+// 删除：报告与命令通道同一套措辞，文件真的被移除。
+const remoteRemoved = await remote.remove(remoteId, {});
+check(
+  'a Remote removal reports success like the command path',
+  remoteRemoved.text.startsWith('已永久删除会话') && remoteRemoved.text.includes('目录已移除'),
+  remoteRemoved.text,
+);
+check('a Remote removal removes the artifacts', !fs.existsSync(remoteDir));
+check(
+  'a Remote removal broadcasts the removal',
+  remoteSeam.emitted.some(([name, id]) => name === 'api-session/removed' && id === remoteId),
+  JSON.stringify(remoteSeam.emitted),
+);
 
 const deleted = await deleteHandler({ agent: { id: carrierId }, rawInput: `--id ${targetId}` });
 check('deleting reports success', deleted.kind === 'success', deleted.text);
