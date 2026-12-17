@@ -1525,6 +1525,92 @@ check(
   JSON.stringify(deleteSeam.emitted),
 );
 
+// --- 会话删掉后，变空的项目目录也一并移除 --------------------------------
+// `~/.dsh/sessions/<cwd key>/<session>` 删掉最里层后，`<cwd key>` 若只装着
+// 这一个会话（通常还带一个 Finder 的 `.DS_Store`），就会留下一个空壳，让
+// 用户以为"会话文件没删"。删除应把这种空项目目录也收掉，但又不能碰还有
+// 别的会话的项目目录，更不能碰会话根本身。
+{
+  const pruneHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-prune-'));
+  const pruneRoot = path.join(pruneHome, 'sessions');
+  const pruneKey = '--Users-xhx-test-lonely--';
+  const pruneId = 'session-lonely';
+  const pruneDir = path.join(pruneRoot, pruneKey, pruneId);
+  fs.mkdirSync(pruneDir, { recursive: true });
+  const pruneLog = path.join(pruneDir, 'session.v4.jsonl.zstd');
+  fs.writeFileSync(pruneLog, 'x');
+  fs.writeFileSync(path.join(pruneDir, 'session.lock'), '');
+  // Finder 常在这里留一个 `.DS_Store`：它不算"有内容"，应随空目录一起清掉。
+  fs.writeFileSync(path.join(pruneRoot, pruneKey, '.DS_Store'), '');
+  const pruneServices = () => ({
+    sessionPersistence: {
+      root: pruneRoot,
+      stat: async (id) =>
+        id === pruneId ? { header: { id, cwd: '/Users/xhx/test/lonely' }, sizeBytes: 1, location: { kind: 'jsonl', path: pruneLog } } : undefined,
+    },
+    workspaceRegistry: {
+      unarchiveSession: async () => {},
+      unpinSession: async () => {},
+      list: () => [],
+      resolveByPath: async () => undefined,
+    },
+    storage: { backend: { names: () => [], get: () => undefined } },
+  });
+  const pruneSeam = makeContext({ sessionId: 'session-carrier', session: {}, services: pruneServices() });
+  apply(pruneSeam.ctx);
+  const pruneHandler = pruneSeam.commands.find((definition) => definition.name === DELETE_COMMAND)?.handler;
+  const pruned = await pruneHandler({ agent: { id: 'session-carrier' }, rawInput: `--id ${pruneId}` });
+  check('deleting a lone session reports success', pruned.kind === 'success', pruned.text);
+  check(
+    'the emptied project directory is removed too',
+    !fs.existsSync(path.join(pruneRoot, pruneKey)),
+    JSON.stringify(fs.existsSync(pruneRoot) ? fs.readdirSync(pruneRoot) : []),
+  );
+  check('the sessions root itself is kept', fs.existsSync(pruneRoot));
+  check('the removal report names the pruned project directory', String(pruned.text).includes('项目目录已清空并移除'), pruned.text);
+  fs.rmSync(pruneHome, { recursive: true, force: true });
+}
+
+{
+  const sharedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-shared-'));
+  const sharedRoot = path.join(sharedHome, 'sessions');
+  const sharedKey = '--Users-xhx-test-shared--';
+  const sharedProject = path.join(sharedRoot, sharedKey);
+  const removeId = 'session-remove-one';
+  const keepId = 'session-keep-one';
+  for (const id of [removeId, keepId]) {
+    const dir = path.join(sharedProject, id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'session.v4.jsonl.zstd'), id);
+  }
+  const sharedLog = path.join(sharedProject, removeId, 'session.v4.jsonl.zstd');
+  const sharedServices = () => ({
+    sessionPersistence: {
+      root: sharedRoot,
+      stat: async (id) =>
+        id === removeId ? { header: { id, cwd: '/Users/xhx/test/shared' }, sizeBytes: 1, location: { kind: 'jsonl', path: sharedLog } } : undefined,
+    },
+    workspaceRegistry: {
+      unarchiveSession: async () => {},
+      unpinSession: async () => {},
+      list: () => [],
+      resolveByPath: async () => undefined,
+    },
+    storage: { backend: { names: () => [], get: () => undefined } },
+  });
+  const sharedSeam = makeContext({ sessionId: 'session-carrier', session: {}, services: sharedServices() });
+  apply(sharedSeam.ctx);
+  const sharedHandler = sharedSeam.commands.find((definition) => definition.name === DELETE_COMMAND)?.handler;
+  const sharedRemoved = await sharedHandler({ agent: { id: 'session-carrier' }, rawInput: `--id ${removeId}` });
+  check('deleting one of several sessions succeeds', sharedRemoved.kind === 'success', sharedRemoved.text);
+  check(
+    'a project directory still holding another session is kept',
+    fs.existsSync(sharedProject) && fs.existsSync(path.join(sharedProject, keepId)),
+  );
+  check('no pruned-project line is reported when the project directory survives', !String(sharedRemoved.text).includes('项目目录已清空并移除'), sharedRemoved.text);
+  fs.rmSync(sharedHome, { recursive: true, force: true });
+}
+
 // 该命令绝不能对其采取行动的每一种会话命名方式。
 check(
   'a Session cannot delete itself',

@@ -133,8 +133,8 @@ export default class RevertFilesRemote extends TypertRemoteService {
    */
   async remove(sessionId, options) {
     try {
-      const { inspection, evicted, terminals, snapshots } = await this.removeSession(sessionId, { force: wantsForce(options) });
-      return { text: describeRemoval({ inspection, evicted, terminals, snapshots }).join('\n') };
+      const { inspection, evicted, terminals, snapshots, pruned } = await this.removeSession(sessionId, { force: wantsForce(options) });
+      return { text: describeRemoval({ inspection, evicted, terminals, snapshots, pruned }).join('\n') };
     } catch (error) {
       throw asRemoteError(error);
     }

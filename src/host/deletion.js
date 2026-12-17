@@ -3,7 +3,7 @@
  *
  * 只依赖注入的 ctx / discoverRepoAt / refsUnder / runGit / sweepOrphanIndexes / sweepDeadNamespaces / namespaceOf，不 import index.js。
  */
-import { chmod, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, readFile, readdir, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import { formatBytes } from './format.js';
@@ -25,15 +25,16 @@ export const deletionRefused = (inspection, force) => inspection?.resident === t
 
 /**
  * 一次删除结果的报告正文：命令通道与 Remote 通道共用同一份措辞。
- * @param {{inspection: object, evicted: object|undefined, terminals: {closed: string[], failures: string[]}, snapshots: object}} result - `removeSession` 的结果。
+ * @param {{inspection: object, evicted: object|undefined, terminals: {closed: string[], failures: string[]}, snapshots: object, pruned?: string}} result - `removeSession` 的结果；`pruned` 是被一并移除的空项目目录。
  * @returns {string[]} 报告行。
  */
-export const describeRemoval = ({ inspection, evicted, terminals, snapshots }) => {
+export const describeRemoval = ({ inspection, evicted, terminals, snapshots, pruned }) => {
   const lines = [`已永久删除会话 ${inspection.sessionId}。`];
   if (evicted !== undefined) lines.push('删除前已把这个会话从本次 DSH 运行中卸载。');
   if (terminals.closed.length > 0) lines.push(`已关闭它的 ${terminals.closed.length} 个 Agent 终端。`);
   for (const failure of terminals.failures) lines.push(failure);
   if (inspection.directory !== undefined) lines.push(`目录已移除：${inspection.directory}`);
+  if (typeof pruned === 'string' && pruned !== '') lines.push(`项目目录已清空并移除：${pruned}`);
   if (snapshots !== undefined) {
     if (snapshots.removed > 0) {
       lines.push(`顺带清掉了它在 ${snapshots.repo} 里的 ${snapshots.removed} 条快照 ref 与私有索引。`);
@@ -281,6 +282,41 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
   };
 
   /**
+   * 会话目录是 `<root>/<cwd key>/<session segment>` 三层。删掉最里层之后，
+   * `<cwd key>` 这个项目目录往往只装着它自己，于是会留下一个（可能只剩
+   * `.DS_Store` 的）空壳——用户看到的仍是「`~/.dsh/sessions` 里还有东西」。
+   * 这里在会话目录移除之后，只有两种情况下才清掉那个项目目录：
+   *   - 它是配置根的直接子目录（绝不碰根本身，也绝不越出根）；
+   *   - 里面除了 `.DS_Store` 没有别的条目（别的会话或用户数据都不动）。
+   * 全程 best-effort：清不掉只当没清，不影响已完成（且不可逆）的会话删除。
+   * @param {object} inspection - `inspectDeletion` 的结果，用它的 `directory` 与 `sessionRoot`。
+   * @returns {Promise<string|undefined>} 被移除的空项目目录；没有可移除的为 undefined。
+   */
+  const pruneEmptyProjectDirectory = async (inspection) => {
+    const directory = inspection?.directory;
+    const root = typeof inspection?.sessionRoot === 'string' ? path.resolve(inspection.sessionRoot) : undefined;
+    if (typeof directory !== 'string' || directory === '' || root === undefined) return undefined;
+    const parent = path.dirname(path.resolve(directory));
+    // 只允许移除配置根的直接子目录：根本身与其上层的任何目录都不属于本插件。
+    if (parent === root || path.dirname(parent) !== root) return undefined;
+    let entries;
+    try {
+      entries = await readdir(parent);
+    } catch {
+      return undefined;
+    }
+    // 项目目录里还剩别的会话（或用户自己的文件）就保留它。
+    if (entries.some((name) => name !== '.DS_Store')) return undefined;
+    try {
+      for (const name of entries) await rm(path.join(parent, name), { force: true });
+      await rmdir(parent);
+      return parent;
+    } catch {
+      return undefined;
+    }
+  };
+
+  /**
    * 已挂载的 JSON 存储后端写入时所用的所有根，已去重。
    * 删除需要其中之一来定位会话的投影检查点：每条记录一份
    * 文档，保存投影值 —— 其中包括标题和
@@ -420,6 +456,9 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
     return {
       sessionId,
       directory,
+      // 配置根：删除之后用来判定/清理变空的项目目录，也用于把递归删除
+      // 限制在根内。`directory` 为 undefined 时它可能是 undefined。
+      sessionRoot: root,
       sizeBytes: Number.isSafeInteger(snapshot.sizeBytes) ? snapshot.sizeBytes : undefined,
       // 本进程实体化过的会话仍在日志上持有写入者，所以
       // 存储会在下次 flush 时重新创建产物 —— 除非先把那个
@@ -444,6 +483,7 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
   const describeDeletion = (inspection, request = { force: false }) => {
     const lines = [`会话：${inspection.sessionId}`];
     if (inspection.directory !== undefined) lines.push(`目录：${inspection.directory}`);
+    if (inspection.directory !== undefined) lines.push('若它所在的项目目录在移除后变空（只剩 .DS_Store 也算空），那个空目录也会被一并删除。');
     const size = formatBytes(inspection.sizeBytes);
     if (size !== undefined) lines.push(`会话日志：${size}`);
     lines.push('同时清除该会话的投影缓存、它在工作目录所在仓库里的回退快照 ref（refs/dsh/revert-files/…），以及工作区注册表中的归档、置顶与成员记录。');
@@ -736,6 +776,9 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
       }
     }
     if (inspection.directory !== undefined) await rm(inspection.directory, { recursive: true, force: true });
+    // 会话目录删掉后，若它就是那个项目目录的唯一内容，把空项目目录也收掉，
+    // 否则 `~/.dsh/sessions` 下会一直留着空壳（通常还带一个 `.DS_Store`）。
+    const pruned = await pruneEmptyProjectDirectory(inspection);
     // 投影缓存：有存储域就通过域的表删除（后端自己决定落在哪个文件）；
     // 否则退回旧的按候选路径逐个删除。缓存是派生的可丢弃数据 —— 删不掉
     // 只会留一条陈旧记录、下一次冷读会重建，不该把一次已完成的删除判成失败。
@@ -768,7 +811,7 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
     } catch (error) {
       ctx.logger?.warn?.(`revert-files: api-session/removed broadcast failed after deleting ${sessionId}: ${errorReason(error)}`);
     }
-    return { inspection, evicted, terminals, snapshots };
+    return { inspection, evicted, terminals, snapshots, pruned };
   };
 
   /**
