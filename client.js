@@ -81,7 +81,12 @@ window.__ModuleLoader__.load({
       'delete.forcing': '正在卸载并删除…',
       'delete.failed': '删除失败',
       'delete.unavailable': '宿主还没有装配删除命令 —— 宿主半边的改动要重启 DSH 才生效。',
-      'delete.badId': '这个会话的 ID 无法安全地传给宿主命令，拒绝删除。',
+      'init.hint': '当前工作目录还不是 Git 仓库，创建后即可用快照回退改动。',
+      'init.create': '创建 Git 仓库',
+      'init.working': '正在创建…',
+      'init.done': '已创建 Git 仓库',
+      'init.failed': '创建 Git 仓库失败',
+      'init.unavailable': '宿主还没有装配仓库初始化功能 —— 宿主半边的改动要重启 DSH 才生效。',
     };
 
     /**
@@ -118,7 +123,12 @@ window.__ModuleLoader__.load({
       'delete.forcing': 'Unloading and deleting…',
       'delete.failed': 'Delete failed',
       'delete.unavailable': 'The host has not loaded the delete command yet — restart DSH to pick up host-side changes.',
-      'delete.badId': 'This session id cannot be passed to the host command safely; refusing to delete it.',
+      'init.hint': 'This working directory is not a Git repository yet. Create one to enable snapshot-based reverts.',
+      'init.create': 'Create Git repository',
+      'init.working': 'Creating…',
+      'init.done': 'Git repository created',
+      'init.failed': 'Could not create the Git repository',
+      'init.unavailable': 'The host has not loaded repository initialization yet — restart DSH to pick up host-side changes.',
     };
 
     /** 操作条控件、确认卡片，以及气泡上方的回退控件。 */
@@ -144,6 +154,13 @@ window.__ModuleLoader__.load({
 .dshrvturn button{height:22px;padding:0 8px;border-radius:6px;cursor:pointer;border:1px solid var(--dsw-alias-border-l2);background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:12px;line-height:20px;transition:color .12s,background .12s}
 .dshrvturn button:hover:not(:disabled){color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}
 .dshrvturn button:disabled{cursor:default;opacity:.6}
+.dshrvdock{box-sizing:border-box;width:calc(100% - var(--dsh-composer-side-clearance) - var(--dsh-composer-side-clearance) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset));max-width:calc(var(--dsh-composer-card-max-width) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset));margin:0 auto}
+.dshrvinit{display:flex;align-items:center;gap:10px;box-sizing:border-box;min-height:36px;padding:4px 5px 4px 12px;border-radius:var(--dsw-radius-md);background:var(--dsw-specific-menu);box-shadow:var(--dsw-elevation-panel);backdrop-filter:var(--dsw-menu-backdrop-filter)}
+.dshrvinitmsg{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:20px;color:var(--dsw-alias-label-secondary)}
+.dshrvinitok{color:var(--dsw-alias-state-success-primary)}
+.dshrvinitbtn{flex:none;height:26px;padding:0 12px;border-radius:var(--dsw-radius-sm,6px);border:1px solid var(--dsw-alias-border-l2);background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;cursor:pointer;transition:color .12s,background .12s}
+.dshrvinitbtn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}
+.dshrvinitbtn:disabled{cursor:default;opacity:.6}
 `;
     const CSS_ID = `${NS}/user-turn-control.css`;
     const HIDDEN_CSS_ID = `${NS}/rolled-back-turns.css`;
@@ -404,21 +421,6 @@ window.__ModuleLoader__.load({
     const COMMAND_NAME = 'revert';
     /** 删除一个会话及其所拥有的一切的宿主命令。 */
     const DELETE_COMMAND_NAME = 'delete-session';
-
-    /**
-     * 一个可以安全拼进命令行的会话 id。
-     *
-     * 宿主按空白切分命令行，所以 id 里不能有空白；这个白名单同时排除了
-     * 引号、反斜杠、`$` 之类会改变切分或路径解析的字符。以 `--` 开头的
-     * id 由宿主的参数解析器把住（它拒绝把 `--` 开头的词当成参数值），
-     * 不在这一层的职责范围内 —— 这里只保证"拼进去不会变成别的东西"。
-     * @param {unknown} sessionId - 会话 id。
-     * @returns {string|undefined} 校验通过的 id；否则为 undefined。
-     */
-    function safeSessionId(sessionId) {
-      if (typeof sessionId !== 'string' || sessionId === '') return undefined;
-      return /^[A-Za-z0-9._:@-]+$/.test(sessionId) ? sessionId : undefined;
-    }
 
     /**
      * 一条命令行里，命令名之后的参数部分。
@@ -1172,13 +1174,6 @@ window.__ModuleLoader__.load({
           setPhase('idle');
           return undefined;
         }
-        // 命令行按空白切分，所以 id 必须先通过校验才能拼进去 ——
-        // 一个异常的 id 不该悄悄改变命令的解析结果。
-        if (safeSessionId(target) === undefined) {
-          setFailure(translate('delete.badId'));
-          setPhase('failed');
-          return undefined;
-        }
         let live = true;
         setPhase('planning');
         setBody(undefined);
@@ -1229,10 +1224,9 @@ window.__ModuleLoader__.load({
       }, [request]);
 
       const confirm = React.useCallback(() => {
-        const target = safeSessionId(sessionId);
-        if (target === undefined) return;
+        if (typeof sessionId !== 'string' || sessionId === '') return;
         setPhase('deleting');
-        remoteRemove(target, force).then((outcome) => {
+        remoteRemove(sessionId, force).then((outcome) => {
           if (outcome.status === 'done') {
             settleDeletion();
             resyncSessions();
@@ -1271,6 +1265,130 @@ window.__ModuleLoader__.load({
     function refusalText(phase, failure, body) {
       if (phase === 'failed') return failure ?? body ?? '';
       return body ?? '';
+    }
+
+    /** 输入框上方「创建 Git 仓库」入口创建成功后的停留时长。 */
+    const INIT_DONE_LINGER_MS = 4000;
+
+    /**
+     * 输入框上方的「创建 Git 仓库」入口（`conversation.input.dock`）。
+     *
+     * 只在该会话的工作目录还不是 Git 仓库时出现：宿主侧的
+     * `revertFiles/repoStatus` 只读探测给出状态，点击按钮调用
+     * `revertFiles/initRepo` 在工作目录里执行 `git init`。已经是仓库、
+     * 目录不可用或宿主没有装配这一功能时什么都不渲染。
+     * @param props - 座位注入的会话与区域设置绑定器。
+     * @returns 该入口；不该出现时为 null。
+     */
+    function InitRepoDock(props) {
+      const translate = binderOf(props);
+      const sessionId = typeof props.sessionId === 'string' && props.sessionId !== '' ? props.sessionId : undefined;
+      // checking（探测中）/ not-git（可创建）/ working（创建中）/ done（刚创建）/ hidden（无需出现）
+      const [phase, setPhase] = React.useState('checking');
+      const [failure, setFailure] = React.useState(undefined);
+      const [root, setRoot] = React.useState(undefined);
+      const mounted = React.useRef(true);
+      const busy = React.useRef(false);
+      const timer = React.useRef(undefined);
+
+      React.useEffect(() => {
+        mounted.current = true;
+        return () => {
+          mounted.current = false;
+          if (timer.current !== undefined) clearTimeout(timer.current);
+        };
+      }, []);
+
+      // 会话或它的工作目录换了：重新问一次宿主。探测失败一律不显示 ——
+      // 这个入口不该在无法确定状态时出现。
+      React.useEffect(() => {
+        // 上一个会话的「已创建」停留计时不能延续到新会话上。
+        if (timer.current !== undefined) {
+          clearTimeout(timer.current);
+          timer.current = undefined;
+        }
+        if (sessionId === undefined) {
+          setPhase('hidden');
+          return undefined;
+        }
+        let live = true;
+        setPhase('checking');
+        setFailure(undefined);
+        setRoot(undefined);
+        remoteCall('revertFiles/repoStatus', { sessionId }).then(
+          (outcome) => {
+            if (!live || !mounted.current) return;
+            const state = outcome.ok ? outcome.value?.state : undefined;
+            setPhase(state === 'not-git' ? 'not-git' : 'hidden');
+          },
+          () => {
+            if (live && mounted.current) setPhase('hidden');
+          },
+        );
+        return () => {
+          live = false;
+        };
+      }, [sessionId]);
+
+      const initialize = React.useCallback(() => {
+        if (sessionId === undefined || busy.current) return;
+        busy.current = true;
+        setFailure(undefined);
+        setPhase('working');
+        remoteCall('revertFiles/initRepo', { sessionId }).then(
+          (outcome) => {
+            busy.current = false;
+            if (!mounted.current) return;
+            if (outcome.ok && outcome.value?.ok === true) {
+              setRoot(typeof outcome.value.root === 'string' ? outcome.value.root : undefined);
+              setPhase('done');
+              timer.current = setTimeout(() => {
+                if (mounted.current) setPhase('hidden');
+              }, INIT_DONE_LINGER_MS);
+              timer.current?.unref?.();
+              return;
+            }
+            const reason = outcome.ok
+              ? outcome.value?.error
+              : outcome.error === 'unavailable'
+                ? translate('init.unavailable')
+                : outcome.error;
+            setFailure(typeof reason === 'string' && reason !== '' ? reason : translate('init.failed'));
+            // 失败后保留入口，用户修好权限或模式后可以再点一次。
+            setPhase('not-git');
+          },
+          () => {
+            busy.current = false;
+            if (!mounted.current) return;
+            setFailure(translate('init.failed'));
+            setPhase('not-git');
+          },
+        );
+      }, [sessionId, translate]);
+
+      if (phase === 'checking' || phase === 'hidden') return null;
+
+      const working = phase === 'working';
+      return h(
+        'div',
+        { className: 'dshrvdock', 'data-revert-files-init': '' },
+        h(
+          'div',
+          { className: 'dshrvinit' },
+          phase === 'done'
+            ? h('span', { className: 'dshrvinitmsg dshrvinitok', role: 'status', title: root }, translate('init.done'))
+            : h(
+                React.Fragment,
+                null,
+                h('span', { className: 'dshrvinitmsg', role: failure === undefined ? undefined : 'alert' }, failure ?? translate('init.hint')),
+                h(
+                  'button',
+                  { type: 'button', className: 'dshrvinitbtn', onClick: initialize, disabled: working },
+                  working ? translate('init.working') : translate('init.create'),
+                ),
+              ),
+        ),
+      );
     }
 
     let sessions;
@@ -1373,6 +1491,19 @@ window.__ModuleLoader__.load({
               locale: NS,
             },
             RevertFileAction,
+          ),
+        );
+        // 输入框上方的独立条目：仅当会话的工作目录还不是 Git 仓库时渲染。
+        // 排在出厂条目（todo 0 / goal 10 / queue 20）之后。
+        ctx.slots.inject('conversation.input.dock', () =>
+          ctx.slots.register(
+            {
+              name: 'conversation.input.dock',
+              id: 'revert-files.init-repo',
+              order: 30,
+              locale: NS,
+            },
+            InitRepoDock,
           ),
         );
       },

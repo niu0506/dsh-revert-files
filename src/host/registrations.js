@@ -7,7 +7,7 @@
  */
 import { countArgument, tokenize } from './parse.js';
 import { isPositiveTurn, isRecord } from './util.js';
-import { describeRemoval } from './deletion.js';
+import { deletionRefused, describeRemoval } from './deletion.js';
 
 const TOOL_NAME = 'revert_files';
 const COMMAND_NAME = 'revert';
@@ -38,6 +38,7 @@ const parseCommandLine = (line) => {
     const token = tokens[position];
     const value = tokens[position + 1];
     if (token === '--list') request.list = true;
+    // `--dry-run` 是 `--plan` 的别名：两者都只预览，不执行、不改动任何东西。
     else if (token === '--plan' || token === '--dry-run') request.plan = true;
     else if (token === '--gc') request.gc = true;
     else if (token === '--prune') request.prune = true;
@@ -79,18 +80,37 @@ const parseCommandLine = (line) => {
       return request;
     }
   }
+  // 下面每一条都是“接受却会静默丢掉某个参数”的组合：回退不可逆，用户敲出
+  // 两个互相排斥的目标时，宁可报错让他改，也不能悄悄挑一个执行。
   if ((request.seq === undefined) !== (request.index === undefined)) {
     request.error = '--seq 与 --index 必须同时给出。';
     return request;
   }
+  if (request.turn !== undefined && request.seq !== undefined) {
+    request.error = '--turn 与 --seq/--index 不能同时给出：整轮回退和单文件回退是两件事，请只选一个。';
+    return request;
+  }
   if (request.undo !== undefined && (request.turn !== undefined || request.seq !== undefined)) {
     request.error = '--undo 不能与 --turn 或 --seq 一起使用。';
+    return request;
+  }
+  if (request.list && (request.plan || request.turn !== undefined || request.seq !== undefined || request.undo !== undefined)) {
+    request.error = '--list 不能与 --plan、--turn、--seq/--index 或 --undo 一起使用。';
+    return request;
   }
   if ((request.gc || request.prune || request.keep !== undefined) && (request.turn !== undefined || request.seq !== undefined || request.undo !== undefined || request.list)) {
     request.error = '--gc 不能与 --turn、--seq、--undo、--list 一起使用。';
+    return request;
   }
   if (!request.gc && (request.prune || request.keep !== undefined)) {
     request.error = '--prune 与 --keep 只对 --gc 有意义。';
+    return request;
+  }
+  if (request.gc && request.plan && request.prune) {
+    // 预览从不执行回收，`--prune` 在预览里永远不会运行；与其收下再忽略，
+    // 不如明说它只在真正执行 `--gc` 时生效。
+    request.error = '--prune 只在执行 --gc 时生效，不能与 --plan/--dry-run 一起使用。';
+    return request;
   }
   return request;
 };
@@ -200,7 +220,7 @@ export function registerCommands(ctx, { executeRequest, inspectDeletion, describ
   ctx.commands.register({
     name: COMMAND_NAME,
     description: '把工作区和对话恢复到某一轮对话开始前的状态（基于 Git 快照）',
-    input: { hint: '[--list] [--plan] [--turn N] [--seq N --index N] [--undo N] [--gc [--keep N] [--prune] [--plan]]' },
+    input: { hint: '[--list] [--plan|--dry-run] [--turn N] [--seq N --index N] [--undo N] [--gc [--keep N] [--prune] [--plan|--dry-run]]' },
     async handler(invocation) {
       const sessionId = invocation.agent?.id;
       if (typeof sessionId !== 'string' || sessionId === '') {
@@ -210,7 +230,7 @@ export function registerCommands(ctx, { executeRequest, inspectDeletion, describ
       if (request.error !== undefined) {
         return {
           kind: 'error',
-          text: `${request.error}\n用法：/revert [--list] [--plan] [--turn N] [--seq N --index N] [--undo N] [--gc [--keep N] [--prune] [--plan]]`,
+          text: `${request.error}\n用法：/revert [--list] [--plan|--dry-run] [--turn N] [--seq N --index N] [--undo N] [--gc [--keep N] [--prune] [--plan|--dry-run]]`,
         };
       }
       const outcome = await executeRequest(sessionId, request);
@@ -240,7 +260,7 @@ export function registerCommands(ctx, { executeRequest, inspectDeletion, describ
         // 浏览器半边可以在用户确认之前就拒绝。要求了 `--force`
         // 的预览说明卸载之后会做什么，因此它是可确认的。
         if (request.plan) {
-          const blocked = inspection.resident && (request.force !== true || !inspection.evictable);
+          const blocked = deletionRefused(inspection, request.force === true);
           return { kind: blocked ? 'error' : 'success', text: describeDeletion(inspection, { force: request.force === true }) };
         }
         const removal = await removeSession(request.sessionId, {

@@ -45,6 +45,7 @@ import { createSnapshots } from './src/host/snapshot.js';
 import { createRestore } from './src/host/restore.js';
 import { createConversation } from './src/host/conversation.js';
 import { createDeletion } from './src/host/deletion.js';
+import { createInit } from './src/host/init.js';
 import { createRevertService } from './src/host/revert-service.js';
 import { registerRevertTool, registerCommands } from './src/host/registrations.js';
 
@@ -169,7 +170,7 @@ export function apply(ctx) {
 
   const { discoverRepoAt, forgetRepoState, repoFor, namespaceOf, refFor, undoRefFor } = createRepo({ stateFor, cwdOf, runGit, forgetFilterCache });
 
-  const { ensureSnapshot, snapshotFor, snapshotTurns, refsUnder, sweepOrphanIndexes, sweepStaleIndexes, collectSnapshots, pinUndo, snapshotForUndo } = createSnapshots({ ctx, states, stateFor, withLock, repoFor, namespaceOf, refFor, undoRefFor, runGit, gitOk });
+  const { ensureSnapshot, snapshotFor, snapshotTurns, refsUnder, sweepOrphanIndexes, sweepDeadNamespaces, sweepStaleIndexes, collectSnapshots, pinUndo, snapshotForUndo } = createSnapshots({ ctx, states, stateFor, withLock, repoFor, namespaceOf, refFor, undoRefFor, runGit, gitOk });
 
   const { refreshIndex, changedPaths, renameSourceOf, casualtiesFor, restoreTree, restorePaths } = createRestore({ ctx, repoFor, runGit, gitOk, pinUndo });
 
@@ -286,13 +287,15 @@ export function apply(ctx) {
 
   const { executeRequest } = createRevertService({ ctx, stateFor, withLock, policyFor, repoFor, runGit, snapshotFor, snapshotForUndo, snapshotTurns, refreshIndex, changedPaths, renameSourceOf, casualtiesFor, restoreTree, restorePaths, revertConversation, reportConversation, collectSnapshots, sweepStaleIndexes });
 
-  const { inspectDeletion, describeDeletion, removeSession, parseDeleteLine } = createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOrphanIndexes, namespaceOf });
+  const { inspectDeletion, describeDeletion, removeSession, parseDeleteLine } = createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOrphanIndexes, sweepDeadNamespaces, namespaceOf });
+
+  const { repositoryStatus, initializeRepository } = createInit({ cwdOf, policyFor, runGit, discoverRepoAt, forgetFilterCache, stateFor, withLock });
 
   registerRevertTool(ctx, { executeRequest });
   registerCommands(ctx, { executeRequest, inspectDeletion, describeDeletion, removeSession, parseDeleteLine });
 
-  // 删除会话的 Remote 入口：浏览器直接调用宿主，不借任何会话承载命令。
-  // 它与上面的命令通道共用同一份删除处理器；作为子插件挂在 `ctx` 下，
-  // 本插件卸载时它随之卸载，网关的发现也同步撤回。
-  ctx.plugin(RevertFilesRemote, { inspectDeletion, describeDeletion, removeSession });
+  // 浏览器直连宿主的 Remote 入口：删除会话，以及输入框上方「创建 Git 仓库」
+  // 按钮所需的仓库状态查询与初始化。不借任何会话承载命令；作为子插件挂在
+  // `ctx` 下，本插件卸载时它随之卸载，网关的发现也同步撤回。
+  ctx.plugin(RevertFilesRemote, { inspectDeletion, describeDeletion, removeSession, repositoryStatus, initializeRepository });
 }

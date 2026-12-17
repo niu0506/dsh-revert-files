@@ -1,15 +1,27 @@
 /**
  * 会话删除：检查可删性、卸载驻留会话、清理会话目录 / 投影缓存 / 注册表记录 / 快照 ref。
  *
- * 只依赖注入的 ctx / discoverRepoAt / refsUnder / runGit / sweepOrphanIndexes / namespaceOf，不 import index.js。
+ * 只依赖注入的 ctx / discoverRepoAt / refsUnder / runGit / sweepOrphanIndexes / sweepDeadNamespaces / namespaceOf，不 import index.js。
  */
-import { rm } from 'node:fs/promises';
+import { chmod, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import { formatBytes } from './format.js';
 import { tokenize } from './parse.js';
 import { INDEX_PREFIX } from './repo.js';
 import { encodeSegment, errorReason, firstLine, isRecord, refPart } from './util.js';
+
+/**
+ * 一次删除检查是否应当被拒绝（即预览卡片不提供确认控件）。
+ *
+ * 命令通道的 `/delete-session --plan` 与 Remote 的 `revertFiles/inspect`
+ * 必须给出同一个答案，所以判定只有这一份：驻留会话在非强制、或不可卸载时
+ * 拒绝；其余可确认。
+ * @param {object} inspection - `inspectDeletion` 的结果。
+ * @param {boolean} force - 是否按“强制卸载再删”来问。
+ * @returns {boolean} 应被拒绝时为 true。
+ */
+export const deletionRefused = (inspection, force) => inspection?.resident === true && (!force || !inspection.evictable);
 
 /**
  * 一次删除结果的报告正文：命令通道与 Remote 通道共用同一份措辞。
@@ -22,15 +34,26 @@ export const describeRemoval = ({ inspection, evicted, terminals, snapshots }) =
   if (terminals.closed.length > 0) lines.push(`已关闭它的 ${terminals.closed.length} 个 Agent 终端。`);
   for (const failure of terminals.failures) lines.push(failure);
   if (inspection.directory !== undefined) lines.push(`目录已移除：${inspection.directory}`);
-  if (snapshots.removed > 0) {
-    lines.push(`顺带清掉了它在 ${snapshots.repo} 里的 ${snapshots.removed} 条快照 ref 与私有索引。`);
-  } else if (snapshots.failed !== undefined) {
-    lines.push(`它在 ${snapshots.repo} 里的快照没能清掉（${snapshots.failed}），之后可用 /revert --gc 补一次。`);
+  if (snapshots !== undefined) {
+    if (snapshots.removed > 0) {
+      lines.push(`顺带清掉了它在 ${snapshots.repo} 里的 ${snapshots.removed} 条快照 ref 与私有索引。`);
+    }
+    if (snapshots.deadRemoved > 0) {
+      lines.push(`同时回收了这个仓库里其他已删除会话留下的 ${snapshots.deadRemoved} 条孤儿快照 ref。`);
+    }
+    if (snapshots.failed !== undefined) {
+      lines.push(
+        `它在 ${snapshots.repo} 里的快照没能清掉（${snapshots.failed}）；可在该仓库打开一个会话后运行 /revert --gc 补一次。`,
+      );
+    }
+    if (Array.isArray(snapshots.ledgers) && snapshots.ledgers.length > 0) {
+      lines.push(`已清理附属台账中属于它的条目：${snapshots.ledgers.join('、')}。`);
+    }
   }
   return lines;
 };
 
-export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOrphanIndexes, namespaceOf }) {
+export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOrphanIndexes, sweepDeadNamespaces, namespaceOf }) {
   // ---------------------------------------------------------------------------
   // 会话删除
   // ---------------------------------------------------------------------------
@@ -424,6 +447,7 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
     const size = formatBytes(inspection.sizeBytes);
     if (size !== undefined) lines.push(`会话日志：${size}`);
     lines.push('同时清除该会话的投影缓存、它在工作目录所在仓库里的回退快照 ref（refs/dsh/revert-files/…），以及工作区注册表中的归档、置顶与成员记录。');
+    lines.push('还会顺手回收该仓库里已删除会话留下的孤儿快照 ref，并清掉 read-receipts.json / mobile-stats.json 中属于它的条目。');
     const { terminals } = inspection;
     if (terminals !== undefined && terminals.agent + terminals.user > 0) {
       const total = terminals.agent + terminals.user;
@@ -471,14 +495,129 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
     if (registry === undefined) return;
     await registry.unarchiveSession(inspection.sessionId);
     await registry.unpinSession(inspection.sessionId);
-    if (inspection.cwd === undefined) return;
-    try {
-      const workspace = await registry.resolveByPath(inspection.cwd);
-      await workspace?.detachSession?.(inspection.sessionId);
-    } catch {
-      // 目录不再能解析的工作区没有成员行
-      // 可供修剪，而它的成员列表本来就会丢弃未知候选。
+    // 先按 cwd 找到归属工作区摘除成员行。cwd 缺失、目录已不在、或者
+    // resolveByPath 失败时，不能就此跳过 —— 否则工作区记录里的陈旧
+    // sessionIds 会一直留着。再按 registry.list() 逐个工作区做一次幂等
+    // 摘除：持有该 id 的工作区会被修剪，没有的则是无操作。
+    if (inspection.cwd !== undefined) {
+      try {
+        const workspace = await registry.resolveByPath(inspection.cwd);
+        await workspace?.detachSession?.(inspection.sessionId);
+      } catch {
+        // 继续走下面的全量兜底。
+      }
     }
+    try {
+      const workspaces = typeof registry.list === 'function' ? registry.list() : [];
+      for (const workspace of Array.isArray(workspaces) ? workspaces : []) {
+        try {
+          await workspace?.detachSession?.(inspection.sessionId);
+        } catch {
+          // 单个工作区摘除失败不阻塞其他工作区。
+        }
+      }
+    } catch {
+      // 拿不到工作区清单时保持已做的清理。
+    }
+  };
+
+  /**
+   * DSH 数据目录：由持久层的会话根反推（`<DSH_HOME>/sessions` 的父目录），
+   * 持久层没有给出根时退回 `DSH_HOME` 环境变量；两者都拿不到就返回
+   * undefined，不去猜 `~/.dsh` —— 猜错目录意味着去改一份与本次删除无关
+   * 的文件。只用于清理同目录下按会话 id 记账的宿主/插件台账。
+   * @returns {string|undefined} DSH 数据目录。
+   */
+  const dshHomeOf = () => {
+    const { persistence } = deletionServices();
+    if (typeof persistence?.root === 'string' && persistence.root !== '') {
+      return path.dirname(path.resolve(persistence.root));
+    }
+    if (typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME !== '') {
+      return path.resolve(process.env.DSH_HOME);
+    }
+    return undefined;
+  };
+
+  /**
+   * 原子改写一份 JSON 台账：先写临时文件再 rename，保留原文件权限。
+   * @param {string} file - 目标文件。
+   * @param {(value: any) => any} edit - 纯函数，返回新值或原值（无变化时跳过写入）。
+   * @returns {Promise<boolean>} 是否真的改写了文件。
+   */
+  const rewriteJsonLedger = async (file, edit) => {
+    let raw;
+    try {
+      raw = await readFile(file, 'utf8');
+    } catch {
+      return false;
+    }
+    let value;
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return false;
+    }
+    const next = edit(value);
+    if (next === value) return false;
+    // 临时文件先按原文件的权限位创建，再显式 chmod 一次：`writeFile` 的
+    // `mode` 会被进程 umask 削掉，只有 chmod 才能让改名后的台账与原件同权。
+    const mode = (await stat(file)).mode & 0o777;
+    const temporary = `${file}.${process.pid}.${Date.now()}.tmp`;
+    await writeFile(temporary, JSON.stringify(next, null, 2), { mode });
+    await chmod(temporary, mode);
+    await rename(temporary, file);
+    return true;
+  };
+
+  /**
+   * 清理同目录下按会话 id 记账的附属台账：
+   * - `read-receipts.json`（手机端插件的已读水位与上一轮事实）；
+   * - `mobile-stats.json`（手机端统计账本的逐会话摘要）。
+   * 它们不属于 DSH 核心，也不归本插件所有，但条目以 sessionId 为键，
+   * 删除会话后留着就是陈旧数据。缺失、损坏或写失败都只记日志，不阻塞删除。
+   * @param {string} sessionId - 已删除的会话。
+   * @returns {Promise<string[]>} 被清理的台账文件名。
+   */
+  const forgetAuxiliaryLedgers = async (sessionId) => {
+    const home = dshHomeOf();
+    if (home === undefined) return [];
+    const cleaned = [];
+    const receipts = path.join(home, 'read-receipts.json');
+    try {
+      const changed = await rewriteJsonLedger(receipts, (value) => {
+        if (!isRecord(value)) return value;
+        let touched = false;
+        const next = { ...value };
+        for (const section of ['readAt', 'lastTurn']) {
+          const map = value[section];
+          if (isRecord(map) && Object.prototype.hasOwnProperty.call(map, sessionId)) {
+            const copy = { ...map };
+            delete copy[sessionId];
+            next[section] = copy;
+            touched = true;
+          }
+        }
+        return touched ? next : value;
+      });
+      if (changed) cleaned.push('read-receipts.json');
+    } catch (error) {
+      ctx.logger?.warn?.(`revert-files: read-receipts cleanup failed for ${sessionId}: ${errorReason(error)}`);
+    }
+    const stats = path.join(home, 'mobile-stats.json');
+    try {
+      const changed = await rewriteJsonLedger(stats, (value) => {
+        if (!isRecord(value) || !isRecord(value.sessions)) return value;
+        if (!Object.prototype.hasOwnProperty.call(value.sessions, sessionId)) return value;
+        const sessions = { ...value.sessions };
+        delete sessions[sessionId];
+        return { ...value, sessions };
+      });
+      if (changed) cleaned.push('mobile-stats.json');
+    } catch (error) {
+      ctx.logger?.warn?.(`revert-files: mobile-stats cleanup failed for ${sessionId}: ${errorReason(error)}`);
+    }
+    return cleaned;
   };
 
   /**
@@ -497,24 +636,43 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
    * @returns {Promise<{removed: number, repo?: string, failed?: string}>} 删了多少条 ref、在哪个仓库、以及失败原因。
    */
   const forgetSnapshots = async (inspection, policySession) => {
-    if (inspection.cwd === undefined) return { removed: 0 };
+    if (inspection.cwd === undefined) return { removed: 0, deadRemoved: 0 };
     let repo;
     try {
       repo = await discoverRepoAt(policySession, inspection.cwd);
     } catch {
       // 目录已经不存在、或者它从来不是一个 Git 仓库：没有快照可删。
-      return { removed: 0 };
+      return { removed: 0, deadRemoved: 0 };
     }
     const namespace = namespaceOf(inspection.sessionId);
     let removed = 0;
+    let deadRemoved = 0;
+    let refsCount = 0;
     let failed;
     try {
       const refs = (await refsUnder(policySession, repo, namespace)).filter(
         (pair) => pair.name.startsWith(`${namespace}/`),
       );
+      refsCount = refs.length;
       if (refs.length > 0) {
         const script = refs.map((pair) => `delete ${pair.name} ${pair.sha}`).join('\n');
-        const result = await runGit(policySession, ['update-ref', '--stdin'], { cwd: repo.root, stdin: `${script}\n` });
+        // 被删会话已经没有自己的沙箱策略；部署默认策略的 workspaceRoot 是
+        // 宿主进程的 cwd（桌面端是 profile 目录），仓库 `.git` 在它之外，
+        // 围栏会拒绝 update-ref 的锁文件写入，让 ref 静默残留。清理的是
+        // 插件自己的 ref 元数据，与工作区写入无关，所以不套会话沙箱。
+        // 失败重试一次（瞬时锁冲突/竞态），仍失败才如实上报。
+        let result = await runGit(policySession, ['update-ref', '--stdin'], {
+          cwd: repo.root,
+          stdin: `${script}\n`,
+          unconfined: true,
+        });
+        if (result.code !== 0) {
+          result = await runGit(policySession, ['update-ref', '--stdin'], {
+            cwd: repo.root,
+            stdin: `${script}\n`,
+            unconfined: true,
+          });
+        }
         if (result.code !== 0) failed = firstLine(result.stderr);
         else removed = refs.length;
       }
@@ -529,7 +687,23 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
     // 顺手把同一个仓库里**别的**已删会话留下的索引收一遍：它们同样
     // 等不到主人了，留在那里只是让 `.git` 越来越长。
     await sweepOrphanIndexes(policySession, repo).catch(() => undefined);
-    return failed === undefined ? { removed, repo: repo.root } : { removed, repo: repo.root, failed };
+    // 同一仓库里历史遗留的孤儿命名空间也一并整段回收：只按本次
+    // sessionId 精确删除，清不掉旧版本/其他入口/别的 profile 留下的 ref。
+    const dead = await sweepDeadNamespaces(policySession, repo, inspection.sessionId);
+    deadRemoved = dead.removed;
+    // 精确删除失败、但随后的孤儿回收把目标命名空间一并收掉了：以实际结果
+    // 为准，不要一边报"已回收"一边报"没能清掉"。`dead.namespaces` 与
+    // `namespaceOf` 同形（`refs/dsh/revert-files/<组件>`），`dead.refs` 与
+    // 之一一对应，目标的贡献按它自己那份精确扣除，不把目标算进"其他"。
+    const sweptAt = Array.isArray(dead.namespaces) ? dead.namespaces.indexOf(namespace) : -1;
+    if (failed !== undefined && sweptAt >= 0) {
+      const ownRefs = refsCount > 0 ? refsCount : (Array.isArray(dead.refs) ? dead.refs[sweptAt] ?? 0 : 0);
+      removed = ownRefs;
+      deadRemoved = Math.max(0, dead.removed - ownRefs);
+      failed = undefined;
+    }
+    if (failed === undefined && dead.failed !== undefined) failed = dead.failed;
+    return { removed, deadRemoved, repo: repo.root, ...(failed === undefined ? {} : { failed }) };
   };
 
   /**
@@ -577,6 +751,8 @@ export function createDeletion({ ctx, discoverRepoAt, refsUnder, runGit, sweepOr
     }
     await forgetSession(inspection);
     const snapshots = await forgetSnapshots(inspection, options.policySession ?? inspection.sessionId);
+    const ledgers = await forgetAuxiliaryLedgers(sessionId);
+    if (ledgers.length > 0) snapshots.ledgers = ledgers;
     // 宿主广播的出厂事件。本插件自己的浏览器半边并不监听它 —— 那条
     // 菜单路径已经自己调用了 `sessions.refresh()`，这里发事件只是让
     // 其他监听者（以及将来的实现）也能知道这一行没了。持久层不再

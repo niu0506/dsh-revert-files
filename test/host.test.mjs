@@ -1376,7 +1376,7 @@ apply(remoteSeam.ctx);
 const remote = remoteOf(remoteSeam);
 check('the host mounts the deletion Remote service', remote !== undefined);
 check(
-  'the Remote service marks inspect and remove as Remote methods',
+  'the Remote service marks inspect, remove, repoStatus and initRepo as Remote methods',
   JSON.stringify(
     Object.getOwnPropertyDescriptor(Object.getPrototypeOf(remote), '@deepseek-ai/dsh-typert-protocol/remote-methods')?.value,
   ) ===
@@ -1385,6 +1385,8 @@ check(
       methods: [
         { method: 'inspect', invocation: { kind: 'direct' } },
         { method: 'remove', invocation: { kind: 'direct' } },
+        { method: 'repoStatus', invocation: { kind: 'direct' } },
+        { method: 'initRepo', invocation: { kind: 'direct' } },
       ],
     }),
 );
@@ -1401,7 +1403,7 @@ const gatewayParameterNames = (callable) => {
   const body = source.slice(open + 1, close).trim();
   return body === '' ? [] : body.split(',').map((part) => part.trim());
 };
-for (const method of ['inspect', 'remove']) {
+for (const method of ['inspect', 'remove', 'repoStatus', 'initRepo']) {
   const parts = gatewayParameterNames(remote[method]);
   check(
     `the Remote method ${method} uses plain identifier parameters`,
@@ -1418,8 +1420,13 @@ for (const method of ['inspect', 'remove']) {
 const remotePlan = await remote.inspect(remoteId, {});
 check(
   'a Remote inspection reports the artifacts and is confirmable',
-  remotePlan.refused === false && remotePlan.text.includes(remoteDir) && remotePlan.inspection?.sessionId === remoteId,
+  remotePlan.refused === false && remotePlan.text.includes(remoteDir),
   remotePlan.text,
+);
+check(
+  'a Remote inspection returns only what the card reads',
+  Object.keys(remotePlan).sort().join(',') === 'refused,text',
+  JSON.stringify(Object.keys(remotePlan)),
 );
 check('a Remote inspection removes nothing', fs.existsSync(remoteLog));
 
@@ -3109,17 +3116,31 @@ await harness('the disposed-session index harness', disposedIndexOnce, (value) =
 // --- 回收参数的拒绝路径 ---------------------------------------------------
 const gcRefusals = async () => {
   const sessionId = 'session-gc-refuse';
-  const { session } = fakeSession({ sessionId, cwd: os.tmpdir(), mode: 'plain' });
+  // 被拒绝的组合在解析层就返回、走不到仓库；为了验证“合法组合没有被误伤”，
+  // 夹具仍需要一个真实的 Git 仓库，让 `--gc --plan` 等真正走到回收逻辑。
+  const repo = seedRepo({ prefix: 'dsh-revert-gc-refuse-', seed: { 'f.txt': 'v0\n' } });
+  const { session } = fakeSession({ sessionId, cwd: repo, mode: 'plain' });
   const { ctx, commands } = makeContext({ sessionId, session });
   apply(ctx);
   const handler = commands.find((definition) => definition.name === COMMAND)?.handler;
   const run = (rawInput) => handler({ agent: { id: sessionId }, rawInput });
-  return {
+  const result = {
     zero: await run('--gc --keep 0'),
     pruneAlone: await run('--prune'),
     mixed: await run('--gc --turn 1'),
     badKeep: await run('--gc --keep abc'),
+    gcList: await run('--gc --list'),
+    gcSeq: await run('--gc --seq 1 --index 0'),
+    gcUndo: await run('--gc --undo 123'),
+    keepAlone: await run('--keep 2'),
+    prunePlan: await run('--gc --prune --plan'),
+    pruneDryRun: await run('--gc --prune --dry-run'),
+    gcPlan: await run('--gc --plan'),
+    gcPlanKeep: await run('--gc --keep 2 --plan'),
+    pruneExec: await run('--gc --prune'),
   };
+  fs.rmSync(repo, { recursive: true, force: true });
+  return result;
 };
 
 await harness('the collection-refusal harness', gcRefusals, (value) => {
@@ -3127,6 +3148,79 @@ await harness('the collection-refusal harness', gcRefusals, (value) => {
   check('--prune alone is refused', value.pruneAlone?.kind === 'error' && value.pruneAlone.text.includes('--gc'), JSON.stringify(value.pruneAlone));
   check('--gc with a turn is refused', value.mixed?.kind === 'error', JSON.stringify(value.mixed));
   check('a non-numeric --keep is refused', value.badKeep?.kind === 'error', JSON.stringify(value.badKeep));
+  check('--gc with --list is refused', value.gcList?.kind === 'error', JSON.stringify(value.gcList));
+  check('--gc with --seq/--index is refused', value.gcSeq?.kind === 'error', JSON.stringify(value.gcSeq));
+  check('--gc with --undo is refused', value.gcUndo?.kind === 'error', JSON.stringify(value.gcUndo));
+  check('--keep without --gc is refused', value.keepAlone?.kind === 'error' && value.keepAlone.text.includes('--gc'), JSON.stringify(value.keepAlone));
+  check(
+    '--prune with a --gc preview is refused instead of silently ignored',
+    value.prunePlan?.kind === 'error' && value.prunePlan.text.includes('--prune') && value.pruneDryRun?.kind === 'error',
+    JSON.stringify({ plan: value.prunePlan, dryRun: value.pruneDryRun }),
+  );
+  check('--gc --plan is still accepted', value.gcPlan?.kind === 'success' && value.gcPlan.text.includes('回收预览'), JSON.stringify(value.gcPlan));
+  check('--gc --keep N --plan is still accepted', value.gcPlanKeep?.kind === 'success' && value.gcPlanKeep.text.includes('回收预览'), JSON.stringify(value.gcPlanKeep));
+  check('--gc --prune without a preview is still accepted', value.pruneExec?.kind === 'success', JSON.stringify(value.pruneExec));
+});
+
+// --- `/revert` 互斥参数：接受却静默丢掉一个目标，等于骗人 -------------------
+// 用户敲出两个互相排斥的目标（整轮 + 单文件、列表 + 回退、列表 + 预览）时，
+// 旧解析器收下全部参数，再由分发层的优先级悄悄只执行其中一个。回退不可逆，
+// 这些组合必须在解析层就拒绝，并且什么都不改。
+const revertConflictOnce = async () => {
+  const sessionId = 'session-revert-conflict';
+  const repo = seedRepo({ prefix: 'dsh-revert-conflict-', seed: { 'tracked.txt': 'before\n' } });
+  const { session, log } = fakeSession({ sessionId, cwd: repo, mode: 'throw', message: 'a refused request never touches the conversation' });
+  const { ctx, handlers, commands, warnings } = makeContext({ sessionId, session });
+  apply(ctx);
+  await openFirstTurn({ log, handlers, session, repo, warnings });
+  fs.writeFileSync(path.join(repo, 'tracked.txt'), 'after\n');
+  const handler = commands.find((definition) => definition.name === COMMAND)?.handler;
+  const run = (rawInput) => handler({ agent: { id: sessionId }, rawInput });
+  const refsBefore = pluginRefs(repo);
+  const cases = {
+    turnAndSeq: await run('--turn 1 --seq 1 --index 0'),
+    turnAndSeqPlan: await run('--turn 1 --seq 1 --index 0 --plan'),
+    seqThenTurn: await run('--seq 1 --index 0 --turn 1'),
+    listAndTurn: await run('--list --turn 1'),
+    listAndSeq: await run('--list --seq 1 --index 0'),
+    listAndUndo: await run('--list --undo 123'),
+    listAndPlan: await run('--list --plan'),
+    undoAndSeq: await run('--undo 123 --seq 1 --index 0'),
+  };
+  const trackedAfter = fs.readFileSync(path.join(repo, 'tracked.txt'), 'utf8');
+  const refsAfter = pluginRefs(repo);
+  // 仍然合法的组合不能被误伤。
+  const listOk = await run('--list');
+  const planOk = await run('--turn 1 --plan');
+  const dryOk = await run('--turn 1 --dry-run');
+  fs.rmSync(repo, { recursive: true, force: true });
+  return { cases, trackedAfter, refsBefore, refsAfter, listOk, planOk, dryOk, warnings };
+};
+
+await harness('the revert-conflict harness', revertConflictOnce, (value) => {
+  const names = {
+    turnAndSeq: '--turn with --seq/--index',
+    turnAndSeqPlan: '--turn with --seq/--index and --plan',
+    seqThenTurn: '--seq/--index followed by --turn',
+    listAndTurn: '--list with --turn',
+    listAndSeq: '--list with --seq/--index',
+    listAndUndo: '--list with --undo',
+    listAndPlan: '--list with --plan',
+    undoAndSeq: '--undo with --seq/--index',
+  };
+  for (const [key, label] of Object.entries(names)) {
+    check(
+      `${label} is refused rather than silently dropping a target`,
+      value.cases[key]?.kind === 'error' && String(value.cases[key]?.text ?? '').includes('用法：'),
+      JSON.stringify(value.cases[key]),
+    );
+  }
+  check('the refused combinations change no file', value.trackedAfter === 'after\n', JSON.stringify(value.trackedAfter));
+  check('the refused combinations change no ref', same(value.refsBefore, value.refsAfter), JSON.stringify({ before: value.refsBefore, after: value.refsAfter }));
+  check('--list alone still works', value.listOk?.kind === 'success' && String(value.listOk.text).includes('第 1 轮'), JSON.stringify(value.listOk));
+  check('--turn N --plan still works', value.planOk?.kind === 'success' && String(value.planOk.text).includes('tracked.txt'), JSON.stringify(value.planOk));
+  check('--turn N --dry-run still works', value.dryOk?.kind === 'success' && String(value.dryOk.text).includes('tracked.txt'), JSON.stringify(value.dryOk));
+  check('the revert-conflict harness logged no snapshot warning', value.warnings.length === 0, JSON.stringify(value.warnings));
 });
 
 /**
@@ -3515,6 +3609,692 @@ await harness('the projection-cache domain harness', projectionCacheDomainOnce, 
   );
   check('the session directory is still removed', value.dirGone === true, value.text);
   check('the projection-cache domain harness logged no snapshot warning', value.warnings.length === 0, JSON.stringify(value.warnings));
+});
+
+// ---------------------------------------------------------------------------
+// 删除会话：真实宿主会拒绝围栏外的 `.git` 写入，快照清理不能因此静默残留
+// ---------------------------------------------------------------------------
+
+/**
+ * 用一个会拒绝所有写入的假沙箱复现桌面宿主的行为：部署默认策略的
+ * workspaceRoot 是宿主进程 cwd（profile 目录），仓库 `.git` 在它之外。
+ * 快照清理必须绕开围栏，并且不能把目标之外的命名空间误删。
+ * @returns {Promise<object>} 观察到的行为。
+ */
+const sandboxedDeletionOnce = async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-delete-sandbox-'));
+  const repo = seedRepo({ prefix: 'dsh-delete-sandbox-repo-', seed: { 'f.txt': 'v0\n' } });
+  const target = 'session-sandboxed-target';
+  const other = 'session-sandboxed-other';
+  const carrier = 'session-sandboxed-carrier';
+  const tree = git(['write-tree'], repo).trim();
+  for (const turn of [1, 2]) git(['update-ref', `refs/dsh/revert-files/${refPart(target)}/turn-${turn}`, tree], repo);
+  git(['update-ref', `refs/dsh/revert-files/${refPart(other)}/turn-1`, tree], repo);
+  git(['update-ref', `refs/dsh/revert-files/${refPart(carrier)}/turn-1`, tree], repo);
+  const targetIndex = path.join(repo, '.git', `dsh-revert-files.index.${refPart(target)}`);
+  const otherIndex = path.join(repo, '.git', `dsh-revert-files.index.${refPart(other)}`);
+  fs.writeFileSync(targetIndex, '');
+  fs.writeFileSync(otherIndex, '');
+  const targetDir = path.join(home, 'sessions', 'x', target);
+  fs.mkdirSync(targetDir, { recursive: true });
+  const log = path.join(targetDir, 'session.v4.jsonl.zstd');
+  fs.writeFileSync(log, 'log bytes');
+  // 一份与当前会话共存的旧台账：目标条目要删，其他条目要留。
+  fs.writeFileSync(
+    path.join(home, 'read-receipts.json'),
+    JSON.stringify({ readAt: { [target]: 111, [carrier]: 222 }, lastTurn: { [target]: { turn: 2 }, [carrier]: { turn: 1 } } }),
+  );
+  fs.writeFileSync(
+    path.join(home, 'mobile-stats.json'),
+    JSON.stringify({ version: 1, updatedAt: 1, days: {}, sessions: { [target]: { title: 'x', gone: true }, [carrier]: { title: 'keep' } }, models: {} }),
+  );
+  // 两份台账各自带一份不同的权限：清理只该改内容，不该顺手把权限改成
+  // 进程默认值。0644 是常见默认，0640 用来证明不是碰巧撞上 umask。
+  fs.chmodSync(path.join(home, 'read-receipts.json'), 0o644);
+  fs.chmodSync(path.join(home, 'mobile-stats.json'), 0o640);
+  const confinedWrites = [];
+  const services = {
+    sessionPersistence: {
+      root: path.join(home, 'sessions'),
+      async stat(id) {
+        return id === target ? { header: { id, cwd: repo }, location: { kind: 'jsonl', path: log } } : undefined;
+      },
+      async list() {
+        return [{ header: { id: carrier } }, { header: { id: other } }];
+      },
+    },
+    workspaceRegistry: {
+      unarchiveSession: async () => {},
+      unpinSession: async () => {},
+      resolveByPath: async () => undefined,
+      list: () => [],
+    },
+    storage: { backend: { names: () => [], get: () => undefined } },
+    // 桌面端缺省策略：默认 workspaceRoot 是宿主 cwd，而不是仓库。
+    sandboxPolicy: { resolve: () => ({ mode: 'workspace-write', workspaceRoot: home }) },
+    // 真实 Seatbelt 允许读取仓库元数据，只拒绝写 `.git`（锁文件）的
+    // 命令；这里按同一判据区分：`update-ref` 被围栏拒绝，其余放行。
+    sandbox: {
+      async confine(argv, policy) {
+        if (argv.includes('update-ref')) {
+          confinedWrites.push(policy.mode);
+          throw new Error('SANDBOX_DENIED: Operation not permitted');
+        }
+        return { argv };
+      },
+    },
+  };
+  const { ctx, commands, warnings } = makeContext({ sessionId: carrier, session: {}, services });
+  apply(ctx);
+  const handler = commands.find((definition) => definition.name === DELETE_COMMAND)?.handler;
+  const outcome = await handler({ agent: { id: carrier }, rawInput: `--id ${target}` });
+  const names = pluginRefs(repo);
+  const receipts = JSON.parse(fs.readFileSync(path.join(home, 'read-receipts.json'), 'utf8'));
+  const stats = JSON.parse(fs.readFileSync(path.join(home, 'mobile-stats.json'), 'utf8'));
+  const receiptsMode = fs.statSync(path.join(home, 'read-receipts.json')).mode & 0o777;
+  const statsMode = fs.statSync(path.join(home, 'mobile-stats.json')).mode & 0o777;
+  const result = {
+    kind: outcome?.kind,
+    text: String(outcome?.text ?? ''),
+    names,
+    confinedWrites,
+    targetIndexGone: !fs.existsSync(targetIndex),
+    otherIndexGone: !fs.existsSync(otherIndex),
+    receipts,
+    stats,
+    receiptsMode,
+    statsMode,
+    warnings,
+  };
+  fs.rmSync(repo, { recursive: true, force: true });
+  fs.rmSync(home, { recursive: true, force: true });
+  return result;
+};
+
+await harness('the sandboxed deletion harness', sandboxedDeletionOnce, (value) => {
+  check('a deletion inside a confining host still succeeds', value.kind === 'success', JSON.stringify(value));
+  check(
+    'the target session refs are gone even when the sandbox would deny the write',
+    !value.names.some((name) => name.includes(refPart('session-sandboxed-target'))),
+    JSON.stringify(value.names),
+  );
+  check(
+    'the carrier and unrelated live refs survive',
+    value.names.some((name) => name.includes(refPart('session-sandboxed-carrier'))) &&
+      value.names.some((name) => name.includes(refPart('session-sandboxed-other'))),
+    JSON.stringify(value.names),
+  );
+  check('the cleanup never asks the sandbox to confine its git writes', value.confinedWrites.length === 0, JSON.stringify(value.confinedWrites));
+  check('the deleted session index is gone', value.targetIndexGone === true, value.text);
+  check('another namespace index is not deleted by this cleanup', value.otherIndexGone === false, JSON.stringify(value));
+  check('read receipts drop the deleted session only', value.receipts.readAt['session-sandboxed-target'] === undefined && value.receipts.readAt['session-sandboxed-carrier'] === 222, JSON.stringify(value.receipts));
+  check('mobile stats drop the deleted session only', value.stats.sessions['session-sandboxed-target'] === undefined && value.stats.sessions['session-sandboxed-carrier']?.title === 'keep', JSON.stringify(value.stats));
+  check(
+    'cleaning read receipts keeps the file mode',
+    value.receiptsMode === 0o644,
+    value.receiptsMode.toString(8),
+  );
+  check(
+    'cleaning mobile stats keeps the file mode',
+    value.statsMode === 0o640,
+    value.statsMode.toString(8),
+  );
+  check('the sandboxed deletion reports success without warnings', value.warnings.length === 0, JSON.stringify(value.warnings));
+});
+
+/**
+ * 删除一个会话时，要顺手把同仓库里历史遗留的孤儿命名空间清掉
+ * （旧版本/其他入口/别的 profile 留下的），但不能碰任何活会话的 ref；
+ * 刚写入的命名空间仍受孤儿索引的 24 小时宽限保护，避免误删正在被
+ * 另一个进程写的快照。
+ * @returns {Promise<object>} 观察到的行为。
+ */
+const orphanSweepOnce = async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-delete-orphans-'));
+  const repo = seedRepo({ prefix: 'dsh-delete-orphans-repo-', seed: { 'f.txt': 'v0\n' } });
+  const target = 'session-orphan-target';
+  const oldDead = 'session-orphan-old-dead';
+  const freshDead = 'session-orphan-fresh-dead';
+  const alive = 'session-orphan-alive';
+  const tree = git(['write-tree'], repo).trim();
+  git(['update-ref', `refs/dsh/revert-files/${refPart(target)}/turn-1`, tree], repo);
+  git(['update-ref', `refs/dsh/revert-files/${refPart(oldDead)}/turn-1`, tree], repo);
+  git(['update-ref', `refs/dsh/revert-files/${refPart(oldDead)}/undo-1`, tree], repo);
+  git(['update-ref', `refs/dsh/revert-files/${refPart(freshDead)}/turn-1`, tree], repo);
+  git(['update-ref', `refs/dsh/revert-files/${refPart(alive)}/turn-1`, tree], repo);
+  const oldIndex = path.join(repo, '.git', `dsh-revert-files.index.${refPart(oldDead)}`);
+  fs.writeFileSync(oldIndex, '');
+  const old = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(oldIndex, old, old);
+  const freshIndex = path.join(repo, '.git', `dsh-revert-files.index.${refPart(freshDead)}`);
+  fs.writeFileSync(freshIndex, '');
+  const dir = path.join(home, 'sessions', 'x', target);
+  fs.mkdirSync(dir, { recursive: true });
+  const log = path.join(dir, 'session.v4.jsonl.zstd');
+  fs.writeFileSync(log, 'log');
+  const services = {
+    sessionPersistence: {
+      root: path.join(home, 'sessions'),
+      async stat(id) {
+        return id === target ? { header: { id, cwd: repo }, location: { kind: 'jsonl', path: log } } : undefined;
+      },
+      async list() {
+        return [{ header: { id: alive } }];
+      },
+    },
+    workspaceRegistry: {
+      unarchiveSession: async () => {},
+      unpinSession: async () => {},
+      resolveByPath: async () => undefined,
+      list: () => [],
+    },
+    storage: { backend: { names: () => [], get: () => undefined } },
+  };
+  const { ctx, commands, warnings } = makeContext({ sessionId: alive, session: {}, services });
+  apply(ctx);
+  const handler = commands.find((definition) => definition.name === DELETE_COMMAND)?.handler;
+  const outcome = await handler({ agent: { id: alive }, rawInput: `--id ${target}` });
+  const names = pluginRefs(repo);
+  const result = {
+    kind: outcome?.kind,
+    text: String(outcome?.text ?? ''),
+    names,
+    oldIndexGone: !fs.existsSync(oldIndex),
+    freshIndexKept: fs.existsSync(freshIndex),
+    warnings,
+  };
+  fs.rmSync(repo, { recursive: true, force: true });
+  fs.rmSync(home, { recursive: true, force: true });
+  return result;
+};
+
+await harness('the orphan-sweep harness', orphanSweepOnce, (value) => {
+  check('the orphan sweep deletion succeeds', value.kind === 'success', JSON.stringify(value));
+  check(
+    'an aged dead namespace is swept whole, turns and undo points together',
+    !value.names.some((name) => name.includes(refPart('session-orphan-old-dead'))),
+    JSON.stringify(value.names),
+  );
+  check(
+    'a live namespace is never swept',
+    value.names.some((name) => name.includes(refPart('session-orphan-alive'))),
+    JSON.stringify(value.names),
+  );
+  check(
+    'a fresh dead namespace waits out the grace window',
+    value.names.some((name) => name.includes(refPart('session-orphan-fresh-dead'))),
+    JSON.stringify(value.names),
+  );
+  check('the aged dead index is cleaned', value.oldIndexGone === true, value.text);
+  check('the fresh dead index is kept', value.freshIndexKept === true, value.text);
+  check('the report names the orphan sweep', value.text.includes('其他已删除会话留下的') && value.text.includes('条孤儿快照 ref'), value.text);
+  check('the orphan-sweep harness logged no snapshot warning', value.warnings.length === 0, JSON.stringify(value.warnings));
+});
+
+/**
+ * 删除只作用于 cwd 指向的那个仓库：注册表里登记的其他工作区仓库
+ * 不参与清理，哪怕里面留着目标的命名空间或已删除会话的孤儿 ref。
+ * 同时 resolveByPath 失败时，注册表的成员行仍要按 id 摘除。
+ * @returns {Promise<object>} 观察到的行为。
+ */
+const detachAndRepoIsolationOnce = async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-delete-isolation-'));
+  const repoA = seedRepo({ prefix: 'dsh-delete-isolation-a-', seed: { 'a.txt': 'a\n' } });
+  const repoB = seedRepo({ prefix: 'dsh-delete-isolation-b-', seed: { 'b.txt': 'b\n' } });
+  const target = 'session-isolation-target';
+  const alive = 'session-isolation-alive';
+  const dead = 'session-isolation-dead';
+  const treeA = git(['write-tree'], repoA).trim();
+  const treeB = git(['write-tree'], repoB).trim();
+  git(['update-ref', `refs/dsh/revert-files/${refPart(target)}/turn-1`, treeA], repoA);
+  git(['update-ref', `refs/dsh/revert-files/${refPart(alive)}/turn-1`, treeA], repoA);
+  git(['update-ref', `refs/dsh/revert-files/${refPart(target)}/turn-1`, treeB], repoB);
+  git(['update-ref', `refs/dsh/revert-files/${refPart(dead)}/turn-1`, treeB], repoB);
+  const deadIndex = path.join(repoB, '.git', `dsh-revert-files.index.${refPart(dead)}`);
+  fs.writeFileSync(deadIndex, '');
+  const old = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(deadIndex, old, old);
+  const dir = path.join(home, 'sessions', 'x', target);
+  fs.mkdirSync(dir, { recursive: true });
+  const log = path.join(dir, 'session.v4.jsonl.zstd');
+  fs.writeFileSync(log, 'log');
+  const detached = [];
+  const services = {
+    sessionPersistence: {
+      root: path.join(home, 'sessions'),
+      async stat(id) {
+        return id === target ? { header: { id, cwd: repoA }, location: { kind: 'jsonl', path: log } } : undefined;
+      },
+      async list() {
+        return [{ header: { id: alive } }];
+      },
+    },
+    workspaceRegistry: {
+      unarchiveSession: async () => {},
+      unpinSession: async () => {},
+      // 目录解析失败：旧逻辑会在 cwd 这里直接返回，成员行永远摘不掉。
+      resolveByPath: async () => {
+        throw new Error('ENOENT');
+      },
+      list: () => [
+        { path: repoA, detachSession: async (id) => detached.push(`a:${id}`) },
+        { path: repoB, detachSession: async (id) => detached.push(`b:${id}`) },
+      ],
+    },
+    storage: { backend: { names: () => [], get: () => undefined } },
+  };
+  const { ctx, commands, warnings } = makeContext({ sessionId: alive, session: {}, services });
+  apply(ctx);
+  const handler = commands.find((definition) => definition.name === DELETE_COMMAND)?.handler;
+  const outcome = await handler({ agent: { id: alive }, rawInput: `--id ${target}` });
+  const namesA = pluginRefs(repoA);
+  const namesB = pluginRefs(repoB);
+  const result = {
+    kind: outcome?.kind,
+    text: String(outcome?.text ?? ''),
+    namesA,
+    namesB,
+    detached,
+    deadIndexGone: !fs.existsSync(deadIndex),
+    warnings,
+  };
+  fs.rmSync(repoA, { recursive: true, force: true });
+  fs.rmSync(repoB, { recursive: true, force: true });
+  fs.rmSync(home, { recursive: true, force: true });
+  return result;
+};
+
+await harness('the detach-and-repo-isolation harness', detachAndRepoIsolationOnce, (value) => {
+  check('the deletion succeeds', value.kind === 'success', JSON.stringify(value));
+  check(
+    'the primary repository loses the target refs',
+    !value.namesA.some((name) => name.includes(refPart('session-isolation-target'))),
+    JSON.stringify(value.namesA),
+  );
+  check(
+    'another registered repository is left untouched: its target ref and dead refs remain',
+    value.namesB.some((name) => name.includes(refPart('session-isolation-target'))) &&
+      value.namesB.some((name) => name.includes(refPart('session-isolation-dead'))),
+    JSON.stringify(value.namesB),
+  );
+  check('the live session keeps its refs in the primary repo', value.namesA.some((name) => name.includes(refPart('session-isolation-alive'))), JSON.stringify(value.namesA));
+  check('the dead namespace index in the other repo is not touched', value.deadIndexGone === false, value.text);
+  check(
+    'the member row is detached through the registry list fallback even when resolveByPath fails',
+    value.detached.includes(`a:${'session-isolation-target'}`) && value.detached.includes(`b:${'session-isolation-target'}`),
+    JSON.stringify(value.detached),
+  );
+  check(
+    'the report never claims another repository was swept',
+    !value.text.includes('同时回收了') && !value.text.includes('其他已登记'),
+    value.text,
+  );
+  check('the repo-isolation harness logged no snapshot warning', value.warnings.length === 0, JSON.stringify(value.warnings));
+});
+
+/**
+ * 精确删除失败、但随后的孤儿回收把目标命名空间一并收掉：
+ * 以实际结果为准——目标算"已清掉"，且它自己的 ref 不能计入"其他已删除会话"。
+ *
+ * 用子进程缝隙拒绝只含目标命名空间的 `update-ref --stdin` 事务（首次与重试
+ * 都拒绝），含孤儿命名空间的整段回收照常放行；夹具里目标与孤儿都已过宽限期。
+ * 缝隙按 stdin 里的 `delete <ref> <sha>` 记录解析出 ref 集合再判断，不对
+ * 脚本文本做子串匹配；因此它依赖 `update-ref --stdin` 的 delete 行形状，
+ * 调用形状若改（例如改成逐条 `update-ref -d`），这里要跟着换。
+ * @returns {Promise<object>} 观察到的行为。
+ */
+const reconcileOnce = async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-delete-reconcile-'));
+  const repo = seedRepo({ prefix: 'dsh-delete-reconcile-repo-', seed: { 'f.txt': 'v0\n' } });
+  const target = 'session-reconcile-target';
+  const carrier = 'session-reconcile-carrier';
+  const dead = 'session-reconcile-dead';
+  const tree = git(['write-tree'], repo).trim();
+  for (const turn of [1, 2]) git(['update-ref', `refs/dsh/revert-files/${refPart(target)}/turn-${turn}`, tree], repo);
+  git(['update-ref', `refs/dsh/revert-files/${refPart(target)}/undo-1`, tree], repo);
+  git(['update-ref', `refs/dsh/revert-files/${refPart(dead)}/turn-1`, tree], repo);
+  git(['update-ref', `refs/dsh/revert-files/${refPart(dead)}/undo-1`, tree], repo);
+  git(['update-ref', `refs/dsh/revert-files/${refPart(carrier)}/turn-1`, tree], repo);
+  const old = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+  for (const id of [target, dead]) {
+    const index = path.join(repo, '.git', `dsh-revert-files.index.${refPart(id)}`);
+    fs.writeFileSync(index, '');
+    fs.utimesSync(index, old, old);
+  }
+  const dir = path.join(home, 'sessions', 'x', target);
+  fs.mkdirSync(dir, { recursive: true });
+  const log = path.join(dir, 'session.v4.jsonl.zstd');
+  fs.writeFileSync(log, 'log');
+  const targetIndex = path.join(repo, '.git', `dsh-revert-files.index.${refPart(target)}`);
+  const deadIndex = path.join(repo, '.git', `dsh-revert-files.index.${refPart(dead)}`);
+  const targetPrefix = `refs/dsh/revert-files/${refPart(target)}/`;
+  /** 从 `update-ref --stdin` 的脚本里解析出被删的 ref；形状之外的行不计。 */
+  const deletedRefsOf = (stdin) =>
+    String(stdin ?? '')
+      .split(/\r?\n/)
+      .map((line) => /^delete\s+(\S+)\s+\S+$/.exec(line.trim()))
+      .filter((match) => match !== null)
+      .map((match) => match[1]);
+  const refused = [];
+  const seam = {
+    resolveExecutable: (name, ...rest) => subprocess.resolveExecutable(name, ...rest),
+    spawn(spec) {
+      const stdin = spec.stdio?.stdin;
+      const script = typeof stdin === 'object' && stdin !== null ? stdin.data : undefined;
+      const refs = spec.argv.includes('update-ref') && typeof script === 'string' ? deletedRefsOf(script) : [];
+      // 只拒绝"仅删目标"的事务；整段回收的事务里还有别的命名空间，放行。
+      const onlyTarget = refs.length > 0 && refs.every((ref) => ref.startsWith(targetPrefix));
+      if (onlyTarget) {
+        refused.push(refs);
+        return {
+          done: Promise.resolve({ exitCode: 128 }),
+          collected: {
+            stdout: { readFrom: () => ({ text: '' }) },
+            stderr: { readFrom: () => ({ text: 'fatal: simulated refusal' }) },
+          },
+          terminate: () => {},
+          waitForExit: async () => {},
+        };
+      }
+      return subprocess.spawn(spec);
+    },
+  };
+  const services = {
+    sessionPersistence: {
+      root: path.join(home, 'sessions'),
+      async stat(id) {
+        return id === target ? { header: { id, cwd: repo }, location: { kind: 'jsonl', path: log } } : undefined;
+      },
+      async list() {
+        return [{ header: { id: carrier } }];
+      },
+    },
+    workspaceRegistry: {
+      unarchiveSession: async () => {},
+      unpinSession: async () => {},
+      resolveByPath: async () => undefined,
+      list: () => [],
+    },
+    storage: { backend: { names: () => [], get: () => undefined } },
+  };
+  const { ctx, commands, warnings } = makeContext({ sessionId: carrier, session: {}, services, seam });
+  apply(ctx);
+  const handler = commands.find((definition) => definition.name === DELETE_COMMAND)?.handler;
+  const outcome = await handler({ agent: { id: carrier }, rawInput: `--id ${target}` });
+  const names = pluginRefs(repo);
+  const result = {
+    kind: outcome?.kind,
+    text: String(outcome?.text ?? ''),
+    names,
+    refused,
+    targetIndexGone: !fs.existsSync(targetIndex),
+    deadIndexGone: !fs.existsSync(deadIndex),
+    warnings,
+  };
+  fs.rmSync(repo, { recursive: true, force: true });
+  fs.rmSync(home, { recursive: true, force: true });
+  return result;
+};
+
+await harness('the reconcile-fallback harness', reconcileOnce, (value) => {
+  check('the deletion succeeds', value.kind === 'success', JSON.stringify(value));
+  // 不钉死重试次数：只要精确删除确实被拒过（首次与重试都会命中），兜底才有意义。
+  check('the direct delete was attempted and refused', value.refused.length >= 1, JSON.stringify(value.refused));
+  const targetRefPrefix = `refs/dsh/revert-files/${refPart('session-reconcile-target')}/`;
+  check(
+    'every refused transaction enumerated the target own three refs and nothing else',
+    value.refused.length > 0 &&
+      value.refused.every((refs) => refs.length === 3 && refs.every((ref) => ref.startsWith(targetRefPrefix))),
+    JSON.stringify(value.refused),
+  );
+  check(
+    'the target namespace is gone after the orphan sweep picked it up',
+    !value.names.some((name) => name.includes(refPart('session-reconcile-target'))),
+    JSON.stringify(value.names),
+  );
+  check(
+    'the aged unrelated dead namespace is swept too',
+    !value.names.some((name) => name.includes(refPart('session-reconcile-dead'))),
+    JSON.stringify(value.names),
+  );
+  check('the live carrier keeps its ref', value.names.some((name) => name.includes(refPart('session-reconcile-carrier'))), JSON.stringify(value.names));
+  check('the target private index is cleaned in the same pass', value.targetIndexGone === true, value.text);
+  check('the aged orphan private index is cleaned too', value.deadIndexGone === true, value.text);
+  // 报告的数字从文案里解析出来再比对，而不是整句字面匹配。
+  const removedLine = /顺带清掉了它在 .+ 里的 (\d+) 条快照 ref/.exec(value.text);
+  const orphansLine = /其他已删除会话留下的 (\d+) 条孤儿快照 ref/.exec(value.text);
+  check(
+    'the target own refs are reported as removed',
+    removedLine !== null && removedLine[1] === '3',
+    value.text,
+  );
+  check(
+    'the other dead session orphans are reported without the target refs',
+    orphansLine !== null && orphansLine[1] === '2',
+    value.text,
+  );
+  check('no stale failure line contradicts the successful cleanup', !value.text.includes('没能清掉'), value.text);
+  check('the reconcile harness logged no snapshot warning', value.warnings.length === 0, JSON.stringify(value.warnings));
+});
+
+// --- `--dry-run` 是 `--plan` 的别名，而不是未被文档化的另一套语义 --------
+// 解析器从第一版起就接受 `--dry-run`，但 README 的用法段、命令 hint 与
+// 错误提示都只写了 `--plan`，也没有任何用例钉住两者等价。别名一旦漂移，
+// 用户敲 `--dry-run` 可能真的执行回退（或直接被当成未知参数拒绝），
+// 两种都不可接受。
+
+/**
+ * 驱动 `--plan` 与 `--dry-run` 的每一种组合：整轮、当前轮、`--gc`。
+ * 别名必须产出逐字相同的报告，且不留下任何 ref、不改动工作区；
+ * 之后的真实回退仍然照常生效，证明 dry run 没有消耗掉快照。
+ * @returns {Promise<object>} 两种写法的报告与观察到的副作用。
+ */
+const dryRunOnce = async () => {
+  const sessionId = 'session-dry-run';
+  const repo = seedRepo({ prefix: 'dsh-revert-dry-run-', seed: { 'tracked.txt': 'before\n' } });
+  const { session, log } = fakeSession({ sessionId, cwd: repo, mode: 'throw', message: 'a dry run never touches the conversation' });
+  const { ctx, handlers, commands, warnings } = makeContext({ sessionId, session });
+  apply(ctx);
+  await openFirstTurn({ log, handlers, session, repo, warnings });
+
+  // 该轮随后改了一个文件、又新建了一个：真正的回退会恢复前者、删除后者。
+  fs.writeFileSync(path.join(repo, 'tracked.txt'), 'after\n');
+  fs.writeFileSync(path.join(repo, 'created-by-turn.txt'), 'new\n');
+
+  const definition = commands.find((candidate) => candidate.name === COMMAND);
+  const handler = definition?.handler;
+  const asAgent = (rawInput) => handler({ agent: { id: sessionId }, rawInput });
+  const refsBefore = pluginRefs(repo);
+
+  const turnPlan = await asAgent('--turn 1 --plan');
+  const turnDry = await asAgent('--turn 1 --dry-run');
+  const barePlan = await asAgent('--plan');
+  const bareDry = await asAgent('--dry-run');
+  const gcPlan = await asAgent('--gc --keep 1 --plan');
+  const gcDry = await asAgent('--gc --keep 1 --dry-run');
+  const refsAfterDry = pluginRefs(repo);
+  const trackedAfterDry = fs.readFileSync(path.join(repo, 'tracked.txt'), 'utf8');
+  const createdAfterDry = fs.existsSync(path.join(repo, 'created-by-turn.txt'));
+  const badTurn = await asAgent('--dry-run --turn abc');
+
+  // 预览之后真实回退必须照常生效。
+  const applied = await asAgent('--turn 1');
+  const restored = fs.readFileSync(path.join(repo, 'tracked.txt'), 'utf8');
+  const createdGone = !fs.existsSync(path.join(repo, 'created-by-turn.txt'));
+
+  fs.rmSync(repo, { recursive: true, force: true });
+  return {
+    hint: String(definition?.input?.hint ?? ''),
+    turnPlan,
+    turnDry,
+    barePlan,
+    bareDry,
+    gcPlan,
+    gcDry,
+    refsBefore,
+    refsAfterDry,
+    trackedAfterDry,
+    createdAfterDry,
+    badTurn,
+    applied,
+    restored,
+    createdGone,
+    warnings,
+  };
+};
+
+await harness('the dry-run alias harness', dryRunOnce, (value) => {
+  const textOf = (outcome) => String(outcome?.text ?? '');
+  check(
+    '--turn --dry-run reports the same preview as --turn --plan',
+    value.turnDry?.kind === 'success' && textOf(value.turnDry) === textOf(value.turnPlan) && textOf(value.turnDry).includes('tracked.txt'),
+    `${textOf(value.turnDry)}\n---\n${textOf(value.turnPlan)}`,
+  );
+  check(
+    'bare --dry-run reports the same preview as bare --plan',
+    value.bareDry?.kind === 'success' && textOf(value.bareDry) === textOf(value.barePlan) && textOf(value.bareDry).includes('tracked.txt'),
+    `${textOf(value.bareDry)}\n---\n${textOf(value.barePlan)}`,
+  );
+  check(
+    '--gc --dry-run reports the same preview as --gc --plan',
+    value.gcDry?.kind === 'success' && textOf(value.gcDry) === textOf(value.gcPlan) && textOf(value.gcDry).includes('回收预览'),
+    `${textOf(value.gcDry)}\n---\n${textOf(value.gcPlan)}`,
+  );
+  check(
+    'a dry run leaves the worktree untouched',
+    value.trackedAfterDry === 'after\n' && value.createdAfterDry === true,
+    JSON.stringify({ tracked: value.trackedAfterDry, created: value.createdAfterDry }),
+  );
+  check(
+    'a dry run leaves every ref in place',
+    same(value.refsBefore, value.refsAfterDry),
+    JSON.stringify({ before: value.refsBefore, after: value.refsAfterDry }),
+  );
+  check(
+    'the command hint advertises --dry-run',
+    value.hint.includes('--dry-run'),
+    value.hint,
+  );
+  check(
+    'the error usage line advertises --dry-run',
+    value.badTurn?.kind === 'error' && textOf(value.badTurn).includes('--dry-run'),
+    textOf(value.badTurn),
+  );
+  check(
+    'a real revert still works after dry runs',
+    value.applied?.kind === 'success' && value.restored === 'before\n' && value.createdGone === true,
+    JSON.stringify({ restored: value.restored, createdGone: value.createdGone, text: textOf(value.applied) }),
+  );
+  check('the dry-run alias harness logged no snapshot warning', value.warnings.length === 0, JSON.stringify(value.warnings));
+});
+
+// --- 输入框上方的「创建 Git 仓库」入口：宿主侧的探测与 git init -----------
+// 浏览器只负责渲染按钮；工作目录是不是仓库、能不能初始化，全部由宿主
+// 通过 Remote 的 repoStatus / initRepo 回答。初始化只执行 `git init`：
+// 不替用户 add、commit 或改配置；已经初始化过的目录原样报告 already。
+
+/**
+ * 在一个普通（非 Git）目录里驱动探测、初始化、重复初始化，以及初始化之后
+ * 的正常快照。只读模式与缺失目录各走一遍失败路径。
+ * @returns {Promise<object>} 观察到的状态与报告。
+ */
+const initRepoHarness = async () => {
+  const sessionId = 'session-init-repo';
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-revert-init-'));
+  fs.writeFileSync(path.join(repo, 'readme.txt'), 'hello\n');
+  const { session, log } = fakeSession({ sessionId, cwd: repo, mode: 'plain' });
+  const seam = makeContext({ sessionId, session });
+  apply(seam.ctx);
+  const remote = remoteOf(seam);
+  const { ctx, handlers, commands, warnings } = seam;
+
+  const before = await remote.repoStatus(sessionId);
+  const beforeGit = fs.existsSync(path.join(repo, '.git'));
+  const initialized = await remote.initRepo(sessionId);
+  const afterGit = fs.existsSync(path.join(repo, '.git'));
+  const after = await remote.repoStatus(sessionId);
+  const again = await remote.initRepo(sessionId);
+  // 初始化之后本会话的快照必须照常落盘（缓存的空树 id 不能沿用非仓库时的结果）。
+  handlers.get('session/event')(session, { type: 'turn/start', seq: 0, time: 0, data: { turn: 1 } });
+  let snapshotRef;
+  try {
+    snapshotRef = await waitForTurnRef(repo, 1, warnings, 8000);
+  } catch (error) {
+    snapshotRef = `FAILED: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  const filesAfterInit = fs.readdirSync(repo).sort();
+  // 只读模式的会话：拒绝初始化，也不留下 `.git`。
+  const readOnlyId = 'session-init-readonly';
+  const readOnlyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-revert-init-ro-'));
+  const readOnlySession = fakeSession({ sessionId: readOnlyId, cwd: readOnlyDir, mode: 'plain' });
+  const readOnlySeam = makeContext({
+    sessionId: readOnlyId,
+    session: readOnlySession.session,
+    services: { sandboxPolicy: { resolve: () => ({ mode: 'read-only', workspaceRoot: readOnlyDir }) } },
+  });
+  apply(readOnlySeam.ctx);
+  const readOnlyRemote = remoteOf(readOnlySeam);
+  const readOnlyBefore = await readOnlyRemote.repoStatus(readOnlyId);
+  const readOnlyInit = await readOnlyRemote.initRepo(readOnlyId);
+  const readOnlyGit = fs.existsSync(path.join(readOnlyDir, '.git'));
+  // 工作目录不存在的会话：探测如实报 unavailable，初始化以错误作答。
+  const missingId = 'session-init-missing';
+  const missingSession = fakeSession({ sessionId: missingId, cwd: path.join(repo, 'no-such-dir'), mode: 'plain' });
+  const missingSeam = makeContext({ sessionId: missingId, session: missingSession.session });
+  apply(missingSeam.ctx);
+  const missingRemote = remoteOf(missingSeam);
+  const missingStatus = await missingRemote.repoStatus(missingId);
+  const missingInit = await missingRemote.initRepo(missingId);
+
+  fs.rmSync(repo, { recursive: true, force: true });
+  fs.rmSync(readOnlyDir, { recursive: true, force: true });
+  return {
+    before,
+    beforeGit,
+    initialized,
+    afterGit,
+    after,
+    again,
+    snapshotRef,
+    filesAfterInit,
+    readOnlyBefore,
+    readOnlyInit,
+    readOnlyGit,
+    missingStatus,
+    missingInit,
+    warnings: [...warnings, ...readOnlySeam.warnings, ...missingSeam.warnings],
+  };
+};
+
+await harness('the init-repository harness', initRepoHarness, (value) => {
+  check('a plain directory is reported as not a Git repository', value.before?.state === 'not-git' && value.beforeGit === false, JSON.stringify(value.before));
+  check(
+    'initializing creates a Git repository',
+    value.initialized?.ok === true && value.initialized?.already === false && value.afterGit === true && String(value.initialized?.text ?? '').includes('已创建 Git 仓库'),
+    JSON.stringify(value.initialized),
+  );
+  check('the repository root is reported back', typeof value.initialized?.root === 'string' && value.initialized.root !== '', JSON.stringify(value.initialized));
+  check('the directory is then reported as a Git repository', value.after?.state === 'git' && value.after?.root === value.initialized?.root, JSON.stringify(value.after));
+  check(
+    'initializing an existing repository is a no-op reported as already',
+    value.again?.ok === true && value.again?.already === true && String(value.again?.text ?? '').includes('无需创建'),
+    JSON.stringify(value.again),
+  );
+  check(
+    'git init touches nothing besides .git',
+    same(value.filesAfterInit, ['.git', 'readme.txt']),
+    JSON.stringify(value.filesAfterInit),
+  );
+  check('a snapshot lands after initialization', typeof value.snapshotRef === 'string' && value.snapshotRef.includes('/turn-1'), String(value.snapshotRef));
+  check('a read-only Session is reported as not a Git repository first', value.readOnlyBefore?.state === 'not-git', JSON.stringify(value.readOnlyBefore));
+  check(
+    'a read-only Session is refused before git init runs',
+    value.readOnlyInit?.ok === false && String(value.readOnlyInit?.error ?? '').includes('只读模式') && value.readOnlyGit === false,
+    JSON.stringify({ init: value.readOnlyInit, git: value.readOnlyGit }),
+  );
+  check('a missing working directory is reported as unavailable', value.missingStatus?.state === 'unavailable', JSON.stringify(value.missingStatus));
+  check('initializing a missing working directory fails with a reason', value.missingInit?.ok === false && String(value.missingInit?.error ?? '').includes('不存在'), JSON.stringify(value.missingInit));
+  check('the init-repository harness logged no snapshot warning', value.warnings.length === 0, JSON.stringify(value.warnings));
 });
 
 report();

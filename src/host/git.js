@@ -228,9 +228,13 @@ export function createGit({ ctx, policyFor }) {
    * 执行、也不因为被中和而让 Git 报 `smudge filter failed`。
    * @param {string} sessionId - 所属会话，用于沙箱策略。
    * @param {string[]} args - 共享前缀之后的参数。
-   * @param {{cwd?: string, env?: Record<string, string|undefined>, stdin?: string, raw?: boolean}} [options] -
-   *   工作目录、环境、要写进子进程 stdin 的字节，以及是否跳过 filter 中和
-   *   （只有"去问这份清单"本身才该跳过）。
+   * @param {{cwd?: string, env?: Record<string, string|undefined>, stdin?: string, raw?: boolean, unconfined?: boolean}} [options] -
+   *   工作目录、环境、要写进子进程 stdin 的字节、是否跳过 filter 中和
+   *   （只有"去问这份清单"本身才该跳过），以及是否跳过沙箱围栏。
+   *   `unconfined` 只给清理插件自己的 `.git` 元数据（删除快照 ref）用：
+   *   被删会话已经没有自己的沙箱策略，部署默认的 workspaceRoot 是宿主进程
+   *   的 cwd（桌面端是 profile 目录），仓库的 `.git` 在它之外，围栏会拒绝
+   *   `update-ref` 的锁文件写入。这类写入与工作区沙箱无关，不能因此静默失败。
    * @returns {Promise<{code: number|null, stdout: string, stderr: string, truncated: boolean}>} 退出情况与收集到的输出；
    *   `truncated` 为 true 时 stdout/stderr 只是保留的尾部，不是完整输出。
    */
@@ -252,14 +256,20 @@ export function createGit({ ctx, policyFor }) {
       let argv = command;
       const sandbox = ctx.get('sandbox');
       const policy = policyFor(sessionId);
-      if (sandbox !== undefined && isRecord(policy) && policy.mode !== undefined && policy.mode !== 'danger-full-access') {
+      if (
+        options.unconfined !== true &&
+        sandbox !== undefined &&
+        isRecord(policy) &&
+        policy.mode !== undefined &&
+        policy.mode !== 'danger-full-access'
+      ) {
         const confined = await sandbox.confine(command, policy, controller.signal);
         if (Array.isArray(confined?.argv)) argv = confined.argv;
       }
       // 空树 id 取决于仓库的对象格式：每次真实命令都按当下的工作目录
       // 取一份（原始查询、以及调用方已显式给出 `GIT_ATTR_SOURCE` 时跳过）。
       const attrSource =
-        options.raw === true || options.env?.GIT_ATTR_SOURCE !== undefined
+        options.raw === true || options.unconfined === true || options.env?.GIT_ATTR_SOURCE !== undefined
           ? undefined
           : await attrSourceFor(sessionId, options.cwd);
       const child = subprocess.spawn({

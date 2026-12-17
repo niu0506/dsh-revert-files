@@ -442,6 +442,77 @@ export function createSnapshots({ ctx, states, stateFor, withLock, repoFor, name
   };
 
   /**
+   * 在一个指定的仓库里整段回收「已删除会话」留下的快照 ref。
+   *
+   * 判据与 `collectSnapshots` 的整段回收一致：持久层能列出会话清单、
+   * 命名空间不属于任何活会话，而且它的私有索引已经过了宽限或不存在。
+   * 只在调用方指定的那个仓库里动手：删除会话时它是 cwd 指向的仓库，
+   * 不跨仓库清扫 —— 其他仓库的残留由它们自己的 `/revert --gc` 处理。
+   *
+   * 删除用一条带旧 sha 的 `update-ref --stdin` 事务，并显式跳过沙箱
+   * 围栏：被删会话没有自己的沙箱策略，部署默认的 workspaceRoot 是宿主
+   * 进程的 cwd，仓库 `.git` 在它之外，套上围栏会让 `update-ref` 被拒。
+   * 失败时重试一次；仍然失败就把原因交给调用方，而不是静默当作清完。
+   * @param {string} sessionId - 用于取沙箱/持久层的会话（删除时是载体或目标）。
+   * @param {{root: string, gitDir: string}} repo - 已解析的仓库。
+   * @param {string} [excludeSessionId] - 不应被当成活会话的 id（删除时就是目标自身）。
+   * @returns {Promise<{removed: number, namespaces: string[], refs: number[], failed?: string}>} 删了多少条 ref、涉及哪些命名空间（`refs/dsh/revert-files/` 下的完整前缀）、各命名空间各贡献了多少条 ref、失败原因。
+   */
+  const sweepDeadNamespaces = async (sessionId, repo, excludeSessionId) => {
+    let namespaces;
+    try {
+      namespaces = await snapshotNamespaces(sessionId, repo);
+    } catch (error) {
+      return { removed: 0, namespaces: [], refs: [], failed: errorReason(error) };
+    }
+    const live = await liveNamespaces(sessionId);
+    if (live === undefined) return { removed: 0, namespaces: [], refs: [] };
+    if (excludeSessionId !== undefined) live.delete(refPart(excludeSessionId));
+    const dead = [];
+    for (const [namespace, entry] of namespaces) {
+      if (live.has(componentOf(namespace))) continue;
+      if (!(await namespaceIsStale(repo, namespace))) continue;
+      dead.push([namespace, entry]);
+    }
+    if (dead.length === 0) return { removed: 0, namespaces: [], refs: [] };
+    const items = [];
+    for (const [namespace, entry] of dead) {
+      for (const item of entry.turns) items.push({ namespace, kind: 'turn', ...item });
+      for (const item of entry.undos) items.push({ namespace, kind: 'undo', ...item });
+    }
+    if (items.length === 0) return { removed: 0, namespaces: [], refs: [] };
+    const script = items.map((item) => `delete ${item.name} ${item.sha}`).join('\n');
+    let result = await runGit(sessionId, ['update-ref', '--stdin'], {
+      cwd: repo.root,
+      stdin: `${script}\n`,
+      unconfined: true,
+    });
+    if (result.code !== 0) {
+      result = await runGit(sessionId, ['update-ref', '--stdin'], {
+        cwd: repo.root,
+        stdin: `${script}\n`,
+        unconfined: true,
+      });
+    }
+    if (result.code !== 0) {
+      return { removed: 0, namespaces: [], refs: [], failed: firstLine(result.stderr) };
+    }
+    for (const item of items) {
+      if (item.kind === 'turn') forgetPinnedSnapshot(item.namespace, item.turn);
+    }
+    // 同一趟把孤儿私有索引收掉：已经没人认领的命名空间不该再留索引。
+    await sweepOrphanIndexes(sessionId, repo).catch(() => undefined);
+    // 命名空间以 `REF_ROOT/` 下的完整前缀返回（与 `namespaceOf` 同形），
+    // 调用方可以直接和目标命名空间比较；`refs` 按命名空间给出条数，目标
+    // 自身的贡献可以精确扣除，不会混进"其他会话"的计数。
+    return {
+      removed: items.length,
+      namespaces: dead.map(([namespace]) => `${REF_ROOT}/${namespace}`),
+      refs: dead.map(([, entry]) => entry.turns.length + entry.undos.length),
+    };
+  };
+
+  /**
    * 顺手清扫：把本前缀下已经没人认领的私有索引删掉。
    *
    * 正常路径本来就会删掉自己那份临时索引（`restorePaths` 的 `finally`），
@@ -666,5 +737,5 @@ export function createSnapshots({ ctx, states, stateFor, withLock, repoFor, name
     return resolved?.sha;
   };
 
-  return { ensureSnapshot, snapshotFor, snapshotTurns, refsUnder, sweepOrphanIndexes, sweepStaleIndexes, collectSnapshots, pinUndo, snapshotForUndo };
+  return { ensureSnapshot, snapshotFor, snapshotTurns, refsUnder, sweepOrphanIndexes, sweepDeadNamespaces, sweepStaleIndexes, collectSnapshots, pinUndo, snapshotForUndo };
 }

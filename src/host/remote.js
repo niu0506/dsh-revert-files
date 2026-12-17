@@ -23,7 +23,7 @@
  * 删除逻辑本身仍在 `deletion.js`：由宿主入口装配好之后作为插件
  * 配置交给本服务，命令通道与 Remote 通道因此共用同一份实现。
  */
-import { describeRemoval } from './deletion.js';
+import { deletionRefused, describeRemoval } from './deletion.js';
 
 /** `@Remote` 装饰器存放方法标记的原型属性名（`dsh-typert-protocol` 的常量）。 */
 const REMOTE_METHODS = '@deepseek-ai/dsh-typert-protocol/remote-methods';
@@ -67,23 +67,6 @@ const markRemote = (service, methods) => {
 };
 
 /**
- * 把一条检查结果压成浏览器需要的字段：它只用来渲染卡片，
- * 不需要宿主内部的全部细节。
- * @param {object} inspection - `inspectDeletion` 的结果。
- * @returns {object} 可 JSON 化的摘要。
- */
-const inspectionView = (inspection) => ({
-  sessionId: inspection.sessionId,
-  directory: inspection.directory,
-  sizeBytes: inspection.sizeBytes,
-  resident: inspection.resident,
-  evictable: inspection.evictable,
-  cachePaths: inspection.cachePaths,
-  cwd: inspection.cwd,
-  terminals: inspection.terminals,
-});
-
-/**
  * 一次 Remote 调用的失败：宿主的业务错误以带稳定码的错误回到浏览器，
  * 文案原样保留，卡片据此显示原因。
  * @param {unknown} error - 捕获到的错误。
@@ -93,6 +76,9 @@ const asRemoteError = (error) => {
   const reason = error instanceof Error ? error.message : String(error);
   return Object.assign(new Error(reason), { code: 'revertFiles/deletion-failed' });
 };
+
+/** 把一个异常压成一行原因（用于不抛出、而是以 `{ok:false,error}` 返回的操作）。 */
+const errorReasonOf = (error) => (error instanceof Error ? error.message : String(error));
 
 /** 是否要求了强制删除；参数来自浏览器，形状必须自查。 */
 const wantsForce = (options) => options !== null && typeof options === 'object' && options.force === true;
@@ -107,31 +93,33 @@ export default class RevertFilesRemote extends TypertRemoteService {
 
   /**
    * @param {import('@deepseek-ai/cordis').Context} ctx - 宿主上下文。
-   * @param {{inspectDeletion: Function, describeDeletion: Function, removeSession: Function}} config - 装配好的删除处理器。
+   * @param {{inspectDeletion: Function, describeDeletion: Function, removeSession: Function, repositoryStatus: Function, initializeRepository: Function}} config - 装配好的删除与仓库初始化处理器。
    */
   constructor(ctx, config) {
     super(ctx, 'revertFiles');
-    const { inspectDeletion, describeDeletion, removeSession } = config;
+    const { inspectDeletion, describeDeletion, removeSession, repositoryStatus, initializeRepository } = config;
     this.inspectDeletion = inspectDeletion;
     this.describeDeletion = describeDeletion;
     this.removeSession = removeSession;
+    this.repositoryStatus = repositoryStatus;
+    this.initializeRepository = initializeRepository;
   }
 
   /**
    * 检查一个会话能否删除、删除会动什么。不触碰任何东西。
    * @param {string} sessionId - 要检查的会话。
    * @param {{force?: boolean}} options - 按"是否强制"来措辞报告。
-   * @returns {Promise<{text: string, refused: boolean, inspection: object}>} 卡片正文、是否被拒绝，以及结构化摘要。
+   * @returns {Promise<{text: string, refused: boolean}>} 卡片正文与是否被拒绝 —— 这正是卡片会读取的全部字段。
    */
   async inspect(sessionId, options) {
     try {
       const inspection = await this.inspectDeletion(sessionId);
       const force = wantsForce(options);
-      // 与命令通道的预览同一套判定：驻留会话在非强制、或不可卸载时，
-      // 报告以拒绝作答，卡片据此只留「关闭」。
-      const refused = inspection.resident && (!force || !inspection.evictable);
+      // 与命令通道的预览同一套判定（`deletionRefused` 是唯一一份）：
+      // 驻留会话在非强制、或不可卸载时，报告以拒绝作答，卡片据此只留「关闭」。
+      const refused = deletionRefused(inspection, force);
       const text = this.describeDeletion(inspection, { force });
-      return { text, refused, inspection: inspectionView(inspection) };
+      return { text, refused };
     } catch (error) {
       throw asRemoteError(error);
     }
@@ -151,6 +139,31 @@ export default class RevertFilesRemote extends TypertRemoteService {
       throw asRemoteError(error);
     }
   }
+  /**
+   * 查询一个会话的工作目录是不是 Git 仓库。只读，不写任何东西。
+   * @param {string} sessionId - 所属会话。
+   * @returns {Promise<{state: 'git'|'not-git'|'unavailable', cwd?: string, root?: string, reason?: string}>} 仓库状态。
+   */
+  async repoStatus(sessionId) {
+    try {
+      return await this.repositoryStatus(sessionId);
+    } catch (error) {
+      throw asRemoteError(error);
+    }
+  }
+
+  /**
+   * 在会话的工作目录里创建 Git 仓库（`git init`）；已经是仓库时原样报告。
+   * @param {string} sessionId - 所属会话。
+   * @returns {Promise<{ok: boolean, already?: boolean, cwd?: string, root?: string, text?: string, error?: string}>} 结果与面向用户的文案。
+   */
+  async initRepo(sessionId) {
+    try {
+      return await this.initializeRepository(sessionId);
+    } catch (error) {
+      return { ok: false, error: errorReasonOf(error) };
+    }
+  }
 }
 
-markRemote(RevertFilesRemote, ['inspect', 'remove']);
+markRemote(RevertFilesRemote, ['inspect', 'remove', 'repoStatus', 'initRepo']);

@@ -368,6 +368,12 @@ let menuRegistration;
 let commandRowEntry;
 /** 删除流程可能选作命令承载的那些会话，以及它们的行。 */
 const carrierId = 'session-2';
+/** 「创建 Git 仓库」入口的注册信息。 */
+let initDockEntry;
+/** 假宿主回答 repoStatus 时给出的仓库状态。 */
+let initState = 'not-git';
+/** 非 undefined 时 initRepo 以这个原因失败。 */
+let initError;
 let snapshotIds = [sessionId, carrierId];
 /** 覆盖特定行的列表元数据（`origin`/`blank` 等），用来断言承载者选择。 */
 let listRows = {};
@@ -402,6 +408,14 @@ const fakeHost = {
         return { ok: false, error: { code: 'revertFiles/deletion-failed', message: deleteRemoveError } };
       }
       return { ok: true, value: { text: 'DELETED session-1' } };
+    }
+    if (endpoint === 'revertFiles/repoStatus') {
+      return { ok: true, value: { state: initState, cwd: '/tmp/workspace', ...(initState === 'git' ? { root: '/tmp/workspace' } : {}) } };
+    }
+    if (endpoint === 'revertFiles/initRepo') {
+      if (initError !== undefined) return { ok: true, value: { ok: false, error: initError } };
+      initState = 'git';
+      return { ok: true, value: { ok: true, already: false, cwd: '/tmp/workspace', root: '/tmp/workspace', text: '已创建 Git 仓库：/tmp/workspace' } };
     }
     return { ok: false, error: { code: 'gateway/invocation-unavailable', message: 'no such endpoint' } };
   },
@@ -456,6 +470,7 @@ plugin.apply({
       if (seat.name === 'shell.overlay') overlayComponent = component;
       if (seat.name === 'conversation.chat.commandview') commandRowEntry = { seat, component };
       if (seat.name === 'deliverables.review.file.actions') fileActionComponent = component;
+      if (seat.name === 'conversation.input.dock') initDockEntry = { seat, component };
       return () => {};
     },
   },
@@ -936,6 +951,120 @@ passNodes.find((node) => node.className === 'dshrvbtn')?.__props?.onClick?.();
 await tick();
 deleteRemoveError = undefined;
 
+// 删除已经走 Remote 的 JSON 参数，不再拼命令行：任何非空字符串 id 都该
+// 原样送到宿主，不能被旧命令通道留下的字符白名单挡在卡片之前。
+const oddId = 'session odd/id';
+remoteCalls.length = 0;
+menuRegistration.resolve({ sessionId: oddId, displayTitle: 'Odd id' })[0].run();
+await tick();
+check(
+  'a Session id with unusual characters still reaches the Host inspection',
+  inspectCalls().length === 1 && inspectCalls()[0]?.args?.sessionId === oddId && cardOf() !== undefined,
+  JSON.stringify(remoteCalls),
+);
+buttonOf()?.__props?.onClick?.();
+await tick();
+check(
+  'confirming passes an unusual Session id through verbatim',
+  removeCalls().length === 1 && removeCalls()[0]?.args?.sessionId === oddId,
+  JSON.stringify(remoteCalls),
+);
+
+// --- 输入框上方的「创建 Git 仓库」入口 ---------------------------
+// 入口通过 conversation.input.dock 注册，只在宿主报告工作目录还不是
+// Git 仓库时渲染；点击后调用 Remote 的 initRepo，成功短暂停留后消失，
+// 失败则保留按钮并展示原因。已经是仓库时什么都不渲染。
+const initCalls = () => remoteCalls.filter((call) => call.endpoint === 'revertFiles/initRepo');
+const statusCalls = () => remoteCalls.filter((call) => call.endpoint === 'revertFiles/repoStatus');
+const initButtonOf = () => passNodes.find((node) => node.className === 'dshrvinitbtn');
+const initDockOf = () => passNodes.find((node) => node.className === 'dshrvdock');
+const initTextOf = () => passNodes.map((node) => node.textContent).join('|');
+const mountInitDock = async () => {
+  const Dock = () => createElement(initDockEntry.component, { sessionId, t: (key) => key });
+  container.children.length = 0;
+  frames.clear();
+  tree = createElement(Dock);
+  mount();
+  await tick();
+  await tick();
+};
+
+check(
+  'the init-repo entry is registered above the composer',
+  initDockEntry?.seat?.name === 'conversation.input.dock' &&
+    initDockEntry.seat.id === 'revert-files.init-repo' &&
+    typeof initDockEntry.seat.order === 'number' &&
+    initDockEntry.seat.locale === '@local/revert-files',
+  JSON.stringify(initDockEntry?.seat),
+);
+
+initState = 'not-git';
+initError = undefined;
+remoteCalls.length = 0;
+await mountInitDock();
+check(
+  'a non-Git workspace asks the Host for its repository status',
+  statusCalls().length === 1 && statusCalls()[0]?.args?.sessionId === sessionId,
+  JSON.stringify(remoteCalls),
+);
+check(
+  'a non-Git workspace shows the init entry with a create button',
+  initDockOf() !== undefined && initButtonOf() !== undefined && initTextOf().includes('init.hint'),
+  JSON.stringify({ dock: initDockOf() !== undefined, button: initButtonOf() !== undefined, text: initTextOf() }),
+);
+check(
+  'the create button is labelled for its locale and not disabled',
+  [initButtonOf()?.__props?.children ?? []].flat().join('') === 'init.create' && initButtonOf()?.__props?.disabled !== true,
+  JSON.stringify(initButtonOf()?.__props),
+);
+
+initButtonOf()?.__props?.onClick?.();
+await tick();
+check(
+  'clicking the button initializes the repository through the Host',
+  initCalls().length === 1 && initCalls()[0]?.args?.sessionId === sessionId && initCalls()[0]?.channel === '/api',
+  JSON.stringify(remoteCalls),
+);
+check(
+  'a successful initialization reports the created repository and drops the button',
+  initTextOf().includes('init.done') && initButtonOf() === undefined && initDockOf() !== undefined,
+  JSON.stringify({ text: initTextOf(), button: initButtonOf() !== undefined }),
+);
+
+// 已经是 Git 仓库：入口完全不渲染，也不该多发一次 initRepo。
+initState = 'git';
+remoteCalls.length = 0;
+await mountInitDock();
+check(
+  'an existing Git repository renders no init entry',
+  statusCalls().length === 1 && initDockOf() === undefined && initButtonOf() === undefined && initCalls().length === 0,
+  JSON.stringify({ remoteCalls, text: initTextOf() }),
+);
+
+// 宿主拒绝（例如只读模式）：展示原因、保留按钮供重试。
+initState = 'not-git';
+initError = '当前会话是只读模式，无法在工作目录里创建 Git 仓库；请切换到可写模式后重试。';
+remoteCalls.length = 0;
+await mountInitDock();
+initButtonOf()?.__props?.onClick?.();
+await tick();
+check(
+  'a refused initialization keeps the entry and shows the Host reason',
+  initTextOf().includes('只读模式') && initButtonOf() !== undefined && initDockOf() !== undefined,
+  JSON.stringify({ text: initTextOf(), button: initButtonOf() !== undefined }),
+);
+// 修好之后再点一次即可成功。
+initError = undefined;
+initButtonOf()?.__props?.onClick?.();
+await tick();
+check(
+  'retrying after the cause is fixed succeeds',
+  initCalls().length === 2 && initTextOf().includes('init.done') && initButtonOf() === undefined,
+  JSON.stringify({ calls: initCalls().length, text: initTextOf() }),
+);
+initState = 'not-git';
+initError = undefined;
+
 // --- 宿主认领了命令却从不回报 ---------------------------
 // 这种情况下没有一份可以照着做的清单。撤回不可逆，所以卡片
 // 必须只留「关闭」—— 绝不能给用户一个"确认撤回"的按钮，
@@ -1087,6 +1216,11 @@ check(
   'the English dictionary covers every Chinese key',
   zhKeys.length > 0 && zhKeys.join('|') === enKeys.join('|'),
   JSON.stringify({ missing: zhKeys.filter((key) => !enKeys.includes(key)) }),
+);
+check(
+  'the deletion dictionaries carry no key for the retired command channel',
+  !zhKeys.includes('delete.badId') && !enKeys.includes('delete.badId'),
+  JSON.stringify({ zh: zhKeys.filter((key) => key.startsWith('delete.')), en: enKeys.filter((key) => key.startsWith('delete.')) }),
 );
 
 // --- 两端共享的常量必须一致 -----------------------------------------
